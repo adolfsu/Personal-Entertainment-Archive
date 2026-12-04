@@ -1,6 +1,48 @@
-﻿param([switch]$NoAutoStart)
+﻿param(
+    [switch]$NoAutoStart, [switch]$FinishUpscale,
+    [int]$OriginalWidth, [int]$OriginalHeight, [int]$ResultWidth, [int]$ResultHeight,
+    [int]$Orientation = 1, [ValidateSet('png','jpg')][string]$ResultFormat = 'png'
+)
 
 $ErrorActionPreference = 'Stop'
+if ($FinishUpscale) {
+    Add-Type -AssemblyName System.Drawing
+    $source = [IO.File]::OpenRead((Join-Path $PWD 'ai.png'))
+    try {
+        $ai = [Drawing.Image]::FromStream($source, $false, $true)
+        if ([long]$ai.Width * $OriginalHeight -ne [long]$ai.Height * $OriginalWidth -or
+            $ai.Height -le $OriginalHeight) { throw '引擎输出的放大比例异常' }
+        $flips = @('RotateNoneFlipNone','RotateNoneFlipNone','RotateNoneFlipX','Rotate180FlipNone',
+                   'RotateNoneFlipY','Rotate90FlipX','Rotate90FlipNone','Rotate270FlipX','Rotate270FlipNone')
+        if ($Orientation -ne 1) { $ai.RotateFlip([Drawing.RotateFlipType]$flips[$Orientation]) }
+        $result = [Drawing.Bitmap]::new($ResultWidth, $ResultHeight)
+        $graphics = [Drawing.Graphics]::FromImage($result)
+        $graphics.CompositingMode = 'SourceCopy'
+        $graphics.InterpolationMode = 'HighQualityBicubic'
+        $graphics.PixelOffsetMode = 'HighQuality'
+        $attributes = [Drawing.Imaging.ImageAttributes]::new()
+        $attributes.SetWrapMode([Drawing.Drawing2D.WrapMode]::TileFlipXY)
+        $rect = [Drawing.Rectangle]::new(0, 0, $ResultWidth, $ResultHeight)
+        $graphics.DrawImage($ai, $rect, 0, 0, $ai.Width, $ai.Height, [Drawing.GraphicsUnit]::Pixel, $attributes)
+        $path = Join-Path $PWD ("result." + $ResultFormat)
+        if ($ResultFormat -eq 'jpg') {
+            $codec = [Drawing.Imaging.ImageCodecInfo]::GetImageEncoders() | Where-Object MimeType -eq 'image/jpeg'
+            $options = [Drawing.Imaging.EncoderParameters]::new(1)
+            $options.Param[0] = [Drawing.Imaging.EncoderParameter]::new([Drawing.Imaging.Encoder]::Quality, [long]94)
+            $result.Save($path, $codec, $options)
+        } else {
+            $result.Save($path, [Drawing.Imaging.ImageFormat]::Png)
+        }
+        $file = [IO.File]::OpenRead($path)
+        $decoded = [Drawing.Image]::FromStream($file, $false, $true)
+        if ($decoded.Width -ne $ResultWidth -or $decoded.Height -ne $ResultHeight) { throw '成图尺寸校验失败' }
+    } finally {
+        foreach ($resource in @($decoded, $file, $options, $attributes, $graphics, $result, $ai, $source)) {
+            if ($null -ne $resource) { $resource.Dispose() }
+        }
+    }
+    exit 0
+}
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing, System.Net.Http
 [Windows.Forms.Application]::EnableVisualStyles()
 $project = [IO.Path]::GetFullPath($PSScriptRoot)
@@ -23,7 +65,8 @@ $http = [Net.Http.HttpClient]::new($handler)
 $session = @{
     Service = $null; Launch = $null; Probe = $null; Network = $null
     Release = $null; ReleaseFor = ''; StopAt = $null; AfterStop = ''
-    OpenWhenReady = !$NoAutoStart; MayClose = $false; Live = $false
+    OpenWhenReady = !$NoAutoStart -and !$env:GRDAG_NO_BROWSER; CloseWhenReady = $false; MayClose = $false; Live = $false
+    RejectedRecord = ''; DiscoverOnOpen = $true
     Issue = ''; UpdateNote = ''; LastUpdate = ''; LegacyBlocked = $false
 }
 
@@ -54,10 +97,16 @@ function Send-Local($port, $path, $body = $null, $timeout = 45000) {
     @{ Request = $request; Cancel = $cancel; Task = $http.SendAsync($request, $cancel.Token) }
 }
 
-function Receive-Local($pending) {
+function Receive-Local($pending, [switch]$ProjectProbe) {
     try {
         $response = $pending.Task.GetAwaiter().GetResult()
-        try { $response.Content.ReadAsStringAsync().GetAwaiter().GetResult() | ConvertFrom-Json }
+        try {
+            if ($ProjectProbe) {
+                if ($response.StatusCode -eq [Net.HttpStatusCode]::NotFound -or $response.Headers.Server.ToString() -notmatch '^GRDAG/') { return }
+                $null = $response.EnsureSuccessStatusCode()
+            }
+            $response.Content.ReadAsStringAsync().GetAwaiter().GetResult() | ConvertFrom-Json
+        }
         finally { $response.Dispose() }
     } finally {
         $pending.Request.Dispose()
@@ -76,40 +125,70 @@ function Get-ServerProcess($processId) {
     if ($process) { $process.Dispose() }
 }
 
-function Find-LegacyService {
-    $session.LegacyBlocked = $false
-    $expected = [regex]::Escape($serverScript)
-    $bundled = Join-Path $project 'runtime\python\python.exe'
-    $previousUpdate = Read-LocalJson $updateFile
+function Get-LoopbackListeners {
     $listeners = @{}
     foreach ($line in (& "$env:SystemRoot\System32\netstat.exe" -ano -p tcp)) {
         if ($line -match '^\s*TCP\s+127\.0\.0\.1:(\d+)\s+0\.0\.0\.0:0\s+\S+\s+(\d+)\s*$') {
-            $listeners[[int]$Matches[2]] = [int]$Matches[1]
+            $listeners[[int]$Matches[1]] = [int]$Matches[2]
         }
     }
+    return $listeners
+}
+
+function Test-ServesProject($port) {
+    # Older servers expose static files but have no project identity endpoint.
+    $name = '.pea-check-' + [Guid]::NewGuid().ToString('N') + '.tmp'
+    $path = Join-Path $project ('web\' + $name)
+    $proof = [Guid]::NewGuid().ToString('N')
+    try {
+        [IO.File]::WriteAllText($path, ('{"proof":"' + $proof + '"}'), [Text.Encoding]::ASCII)
+        $reply = Receive-Local (Send-Local $port "/static/$name" $null 1000) -ProjectProbe
+        return $reply.proof -ceq $proof
+    } catch { return $null }
+    finally { if ([IO.File]::Exists($path)) { [IO.File]::Delete($path) } }
+}
+
+function Find-LegacyService {
+    $session.LegacyBlocked = $false
+    $listeners = Get-LoopbackListeners
     if (!$listeners.Count) { return }
+    $bundled = Join-Path $project 'runtime\python\python.exe'
+    $previousUpdate = Read-LocalJson $updateFile
     foreach ($row in (Get-CimInstance Win32_Process -Filter "Name LIKE 'python%.exe'" -ErrorAction SilentlyContinue)) {
-        $port = $listeners[[int]$row.ProcessId]
-        if (!$port) { continue }
-        $exact = $row.CommandLine -match ('^\s*(?:"[^"]+"|\S+)\s+(?:-B\s+)?(?:"' + $expected + '"|' + $expected + ')\s*$')
-        $relative = $row.CommandLine -match '\s+"?(?:\.\\)?server\.py"?\s*$'
+        $ports = @($listeners.Keys | Where-Object { $listeners[$_] -eq $row.ProcessId })
+        if (!$ports.Count) { continue }
+        if ($row.CommandLine -and $row.CommandLine -notmatch '[\\/\s"]server\.py"?\s*$') { continue }
         $process = Get-ServerProcess $row.ProcessId
         if (!$process) { continue }
         $accepted = $false
-        try { $answer = Receive-Local (Send-Local $port '/api/update/health' $null 450) }
-        catch { $answer = $null }
         try {
-            if (!$answer.version -or $null -eq $answer.instance -or $process.HasExited -or
+            if ($process.HasExited -or
                 [Math]::Abs(($process.StartTime.ToUniversalTime() - $row.CreationDate.ToUniversalTime()).TotalSeconds) -ge 1) { continue }
-            # An update can start a hidden process whose command line is unavailable.
-            $updatedHere = $process.Path -ieq $bundled -and $answer.instance -cmatch '^[a-f0-9]{16}$' -and
-                           $answer.instance -ceq $previousUpdate.job
-            if ($exact -or $updatedHere) {
+            foreach ($port in $ports) {
+                $sameProject = Test-ServesProject $port
+                if ($sameProject -eq $false -or $process.HasExited) { continue }
+                try { $answer = Receive-Local (Send-Local $port '/api/update/health' $null 700) }
+                catch { $answer = $null }
+                if ($null -eq $sameProject) {
+                    $updatedHere = $process.Path -ieq $bundled -and $answer.instance -cmatch '^[a-f0-9]{16}$' -and
+                                   $answer.instance -ceq $previousUpdate.job
+                    if (!$updatedHere) {
+                        if ($answer.version -or $row.CommandLine -like ('*' + [WildcardPattern]::Escape($serverScript) + '*')) {
+                            $session.LegacyBlocked = $true
+                        }
+                        continue
+                    }
+                }
+                if ($process.HasExited -or (Get-LoopbackListeners)[$port] -ne $process.Id) { continue }
+                $stopId = ''
+                $record = Read-LocalJson (Join-Path $control 'service.json')
+                if ($record.stop -cmatch '^[a-f0-9]{32}$' -and $record.pid -eq $process.Id -and $record.port -eq $port -and
+                    $record.instance -ceq $answer.instance -and $record.version -ceq $answer.version) {
+                    $stopId = $record.stop
+                }
                 $accepted = $true
-                return @{ Process = $process; Port = $port; Version = $answer.version; Instance = $answer.instance; Stop = ''; Verified = $true }
-            }
-            if (($relative -and $port -eq 8777) -or $process.Path -ieq $bundled) {
-                $session.LegacyBlocked = $true
+                return @{ Process = $process; Port = $port; Version = $answer.version; Instance = $answer.instance
+                          Stop = $stopId; Verified = $true }
             }
         } finally {
             if (!$accepted) { $process.Dispose() }
@@ -132,17 +211,16 @@ function Open-Archive {
     if ($session.Live) { Start-Process -FilePath (Get-Address $session.Service.Port) }
 }
 
-function Start-Archive {
+function Start-Archive([switch]$DiscoverOnly) {
     if ($session.Service -or $session.Launch -or (Get-UpdateStatus).Active) { return }
-    if ($session.LegacyBlocked) {
-        $session.Service = Find-LegacyService
-        if ($session.Service) { return }
-        if ($session.LegacyBlocked) {
-            $session.Issue = '检测到旧版服务。请先关闭原来的命令窗口，再点“启动”。'
-            return
-        }
-    }
     $session.Issue = ''
+    $session.Service = Find-LegacyService
+    if ($session.Service) { $session.Live = $true; return }
+    if ($session.LegacyBlocked) {
+        $session.Issue = '暂时无法核对旧服务的目录。可重试，或关闭原服务后再启动。'
+        return
+    }
+    if ($DiscoverOnly) { return }
     $exe = Join-Path $project 'runtime\python\python.exe'
     if (![IO.File]::Exists($exe)) {
         $installed = Get-Command python.exe -ErrorAction SilentlyContinue
@@ -169,6 +247,7 @@ function Start-Archive {
             RedirectStandardError = (Join-Path $logs 'desktop-service-error.log')
         }
         $session.Launch = Start-Process @options
+        $null = $session.Launch.Handle
     } catch { $session.Issue = '无法启动服务。' + $_.Exception.Message }
     finally {
         foreach ($name in $saved.Keys) { [Environment]::SetEnvironmentVariable($name, $saved[$name], 'Process') }
@@ -180,7 +259,17 @@ function Ask($message) {
 }
 
 function Stop-Archive($after = '', [switch]$Force) {
-    if ((Get-UpdateStatus).Active -or $session.Network -or !$session.Service.Verified) { return }
+    if ((Get-UpdateStatus).Active -or $session.Network) { return }
+    if (!$session.Service.Verified) {
+        $launch = $session.Launch
+        if ($Force -and $launch -and (Ask '启动长时间未完成。确认结束本次启动吗？')) {
+            if ((Get-UpdateStatus).Active -or ![object]::ReferenceEquals($launch, $session.Launch) -or $session.Service.Verified) { return }
+            if (!$launch.HasExited) { $launch.Kill() }
+            $session.AfterStop = $after
+            $session.StopAt = [DateTime]::UtcNow
+        }
+        return
+    }
     $target = $session.Service
     if ($Force -or !$session.Service.Stop) {
         $warning = if ($session.Service.Stop) { '强制结束可能中断操作。确认结束后台吗？' }
@@ -205,7 +294,14 @@ function Refresh-Service {
         if ([object]::ReferenceEquals($session.Service, $pending.Service)) {
             $session.Live = [bool]($reply -and $reply.instance -ceq $session.Service.Instance -and
                                    $reply.version -ceq $session.Service.Version -and !$session.Service.Process.HasExited)
+            if ($session.Live -and !$session.Service.Verified) {
+                $session.Live = (Get-LoopbackListeners)[[int]$session.Service.Port] -eq $session.Service.Process.Id
+                if ($session.Live -and !$session.Service.Project -and $session.Service.Process.Id -ne $session.Launch.Id) {
+                    $session.Live = [bool](Test-ServesProject $session.Service.Port)
+                }
+            }
             if ($session.Live) { $session.Service.Verified = $true }
+            if ($session.Live) { $session.Service.Upscale = [bool]$reply.upscale }
         }
     }
     if ($session.Service -and $session.Service.Process.HasExited) {
@@ -213,18 +309,26 @@ function Refresh-Service {
         $session.Service = $null
         $session.Live = $false
     }
+    if ($session.Service -and !$session.Service.Verified -and [DateTime]::UtcNow -ge $session.Service.VerifyUntil) {
+        $session.RejectedRecord = $session.Service.Instance
+        $session.Service.Process.Dispose()
+        $session.Service = $null
+    }
     if (!$session.Service) {
         $record = Read-LocalJson (Join-Path $control 'service.json')
         if ($record.stop -cmatch '^[a-f0-9]{32}$' -and $record.instance -cmatch '^[a-f0-9]{16,32}$' -and
+            $record.instance -cne $session.RejectedRecord -and
+            (!$record.project -or $record.project -ieq $project) -and
             $record.pid -is [ValueType] -and $record.port -is [ValueType] -and $record.port -ge 1 -and $record.port -le 65535) {
             $process = Get-ServerProcess $record.pid
             if ($process) {
                 $session.Service = @{ Process = $process; Port = $record.port; Version = $record.version
-                                      Instance = $record.instance; Stop = $record.stop; Verified = $false }
+                                      Instance = $record.instance; Stop = $record.stop; Project = $record.project; Verified = $false
+                                      VerifyUntil = [DateTime]::UtcNow.AddSeconds(5) }
             }
         }
     }
-    if ($session.Service -and !$session.Probe -and !$session.StopAt) {
+    if ($session.Service.Version -and !$session.Probe -and !$session.StopAt) {
         $session.Probe = Send-Local $session.Service.Port '/api/update/health' $null 900
         $session.Probe.Service = $session.Service
     }
@@ -258,6 +362,9 @@ function Open-Folder($path) {
 
 $form = [Windows.Forms.Form]::new()
 $form.Text = '娱乐档案控制台'
+$launcher = Join-Path $project '娱乐档案.exe'
+$appIcon = if ([IO.File]::Exists($launcher)) { [Drawing.Icon]::ExtractAssociatedIcon($launcher) }
+if ($appIcon) { $form.Icon = $appIcon }
 $form.ClientSize = [Drawing.Size]::new(600, 478)
 $form.FormBorderStyle = 'FixedDialog'
 $form.MaximizeBox = $false
@@ -267,17 +374,17 @@ $form.AutoScaleMode = 'Dpi'
 $form.BackColor = [Drawing.Color]::FromArgb(249, 250, 252)
 $form.ForeColor = [Drawing.Color]::FromArgb(27, 35, 46)
 
-function Add-Label($caption, $x, $y, $width, $height, $size = 10, $bold = $false) {
+function Add-Label($caption, $x, $y, $width, $height, $size = 10, $bold = $false, $parent = $form) {
     $item = [Windows.Forms.Label]::new()
     $item.Text = $caption
     $style = if ($bold) { [Drawing.FontStyle]::Bold } else { [Drawing.FontStyle]::Regular }
     $item.Font = [Drawing.Font]::new($form.Font.FontFamily, [single]$size, $style)
     $item.SetBounds($x, $y, $width, $height)
-    $form.Controls.Add($item)
+    $parent.Controls.Add($item)
     $item
 }
 
-function Add-Button($caption, $x, $y, $width, $action) {
+function Add-Button($caption, $x, $y, $width, $action, $parent = $form) {
     $item = [Windows.Forms.Button]::new()
     $item.Text = $caption
     $item.SetBounds($x, $y, $width, 36)
@@ -289,7 +396,7 @@ function Add-Button($caption, $x, $y, $width, $action) {
     $item.Add_Click({
         try { & $action } catch { $state.Issue = $_.Exception.Message }
     }.GetNewClosure())
-    $form.Controls.Add($item)
+    $parent.Controls.Add($item)
     $item
 }
 
@@ -300,17 +407,204 @@ function Add-Divider($y) {
     $form.Controls.Add($line)
 }
 
+function Set-UpscaleSelection($ui, [switch]$Recommend) {
+    $group = if ($ui.Groups.SelectedItems.Count) { $ui.Groups.SelectedItems[0].Tag }
+    if ($group -and $Recommend) { $ui.Target.SelectedItem = [string]$group.recommended }
+    $height = [string]$ui.Target.SelectedItem
+    $eligible = if ($group -and $height) { [int]$group.eligible.PSObject.Properties[$height].Value } else { 0 }
+    $ui.Summary.Text = if ($group) {
+        "已选整组 $($group.count) 张，本次处理 $eligible 张，已达标 $($group.count - $eligible) 张。"
+    } else { '请选择一个分组。' }
+    $busy = [bool]($ui.Command -or $ui.Job.active)
+    $ui.Start.Enabled = !$busy -and $ui.Job.present -and $eligible -gt 0 -and !$ui.Scan
+    $ui.Groups.Enabled = !$busy
+    $ui.Target.Enabled = !$busy
+    $ui.Install.Enabled = !$busy
+    $ui.Detect.Enabled = !$busy
+    $ui.Folder.Enabled = !$busy
+    $ui.Refresh.Enabled = !$busy -and !$ui.Scan
+    $ui.Cancel.Enabled = !$ui.Command -and $ui.Job.active -and $ui.Job.phase -ne 'committing'
+    $ui.Details.Enabled = @($ui.Job.issues | Where-Object { $_ }).Count -gt 0
+}
+
+function Set-UpscaleStatus($ui, $job) {
+    $previous = $ui.Job
+    $ui.Job = $job
+    $ui.Engine.Text = if ($job.tested) { 'Upscayl Lite  ·  显卡检测通过' }
+                      elseif ($job.present) { '已找到 Upscayl 组件  ·  待检测' }
+                      else { '首次使用可安装高清化组件，约 9 MB' }
+    $ui.Status.Text = if ($job.total -gt 0) { "$($job.done) / $($job.total)    $($job.message)" } else { $job.message }
+    if ($job.active -and !$job.total) { $ui.Progress.Style = 'Marquee' }
+    else {
+        $ui.Progress.Style = 'Continuous'
+        $ui.Progress.Maximum = [Math]::Max(1, [int]$job.total)
+        $ui.Progress.Value = [Math]::Min($ui.Progress.Maximum, [int]$job.done)
+    }
+    if ($previous.active -and !$job.active -and !$ui.Scan) {
+        $ui.Scan = Send-Local $ui.Port '/api/upscale/catalog'
+    }
+    Set-UpscaleSelection $ui
+}
+
+function Invoke-UpscaleAction($ui, $operation, $body) {
+    if ($ui.Command) { return }
+    $ui.Command = Send-Local $ui.Port "/api/upscale/$operation" $body
+    Set-UpscaleSelection $ui
+}
+
+function Read-UpscaleDialog($ui) {
+    foreach ($field in @('Scan', 'Poll', 'Command')) {
+        $pending = $ui[$field]
+        if (!$pending -or !$pending.Task.IsCompleted) { continue }
+        $ui[$field] = $null
+        $reply = Receive-Local $pending
+        if (!$reply.ok) { throw $reply.error }
+        if ($field -ne 'Scan') {
+            Set-UpscaleStatus $ui $reply
+            continue
+        }
+        $selected = if ($ui.Groups.SelectedItems.Count) { $ui.Groups.SelectedItems[0].Tag.id }
+        $ui.Groups.BeginUpdate()
+        try {
+            $ui.Groups.Items.Clear()
+            $first = $null
+            foreach ($group in $reply.groups) {
+                $row = [Windows.Forms.ListViewItem]::new([string]$group.label)
+                $row.SubItems.AddRange([string[]]@($group.span, $group.count, "$($group.recommended) px"))
+                $row.Tag = $group
+                $null = $ui.Groups.Items.Add($row)
+                if ($selected -eq $group.id -or (!$first -and $group.count)) { $first = $row }
+            }
+            if (!$first) { $first = $ui.Groups.Items[0] }
+            $first.Selected = $true
+        } finally { $ui.Groups.EndUpdate() }
+        $excluded = @($reply.excluded.PSObject.Properties | ForEach-Object { "$($_.Name) $($_.Value)" })
+        $ui.Excluded.Text = if ($excluded.Count) { '未纳入分组  ·  ' + ($excluded -join '，') } else { '' }
+        Set-UpscaleSelection $ui -Recommend
+    }
+    if (!$ui.Poll -and !$ui.Command) { $ui.Poll = Send-Local $ui.Port '/api/upscale/status' $null 3500 }
+}
+
+function Show-Upscale {
+    if (!$session.Service.Upscale) {
+        $null = [Windows.Forms.MessageBox]::Show($form, '当前后台尚未加载大图高清化。请在控制台点「重启」，再打开此工具。', '大图高清化')
+        return
+    }
+    $dialog = [Windows.Forms.Form]::new()
+    $dialog.Text = '大图高清化'
+    $dialog.Font = $form.Font
+    $dialog.Icon = $form.Icon
+    $dialog.AutoScaleMode = 'Dpi'
+    $dialog.ClientSize = [Drawing.Size]::new(620, 559)
+    $dialog.FormBorderStyle = 'FixedDialog'
+    $dialog.MaximizeBox = $false
+    $dialog.MinimizeBox = $false
+    $dialog.StartPosition = 'CenterParent'
+    $dialog.BackColor = $form.BackColor
+    $dialog.ForeColor = $form.ForeColor
+    $ui = @{ Port = $session.Service.Port; Job = $null; Scan = $null; Poll = $null; Command = $null }
+    $ui.Engine = Add-Label '正在检查高清化组件…' 20 16 578 26 11 $true $dialog
+    $ui.Install = Add-Button '一键安装组件' 20 45 136 { Invoke-UpscaleAction $ui 'install' @{} }.GetNewClosure() $dialog
+    $ui.Detect = Add-Button '检测此电脑' 166 45 124 { Invoke-UpscaleAction $ui 'detect' @{} }.GetNewClosure() $dialog
+    $ui.Folder = Add-Button '选择已有目录' 300 45 140 {
+        $picker = [Windows.Forms.FolderBrowserDialog]::new()
+        $picker.Description = '选择 Upscayl 2.15.0 安装目录或其 resources 目录'
+        $picker.ShowNewFolderButton = $false
+        try {
+            if ($picker.ShowDialog($dialog) -eq 'OK') { Invoke-UpscaleAction $ui 'detect' @{ folder = $picker.SelectedPath } }
+        } finally { $picker.Dispose() }
+    }.GetNewClosure() $dialog
+    $null = Add-Label '沉浸式大图分组' 20 108 265 30 13 $true $dialog
+    $ui.Refresh = Add-Button '刷新分组' 494 96 106 {
+        $ui.Scan = Send-Local $ui.Port '/api/upscale/catalog'
+        Set-UpscaleSelection $ui
+    }.GetNewClosure() $dialog
+    $ui.Groups = [Windows.Forms.ListView]::new()
+    $ui.Groups.AccessibleName = '沉浸式大图分辨率分组'
+    $ui.Groups.SetBounds(20, 141, 580, 174)
+    $ui.Groups.View = 'Details'
+    $ui.Groups.FullRowSelect = $true
+    $ui.Groups.MultiSelect = $false
+    $ui.Groups.HideSelection = $false
+    $ui.Groups.HeaderStyle = 'Nonclickable'
+    $null = $ui.Groups.Columns.Add('全选分组', 154)
+    $null = $ui.Groups.Columns.Add('原图高度（px）', 154)
+    $null = $ui.Groups.Columns.Add('张数', 92)
+    $null = $ui.Groups.Columns.Add('推荐高度', 145)
+    $dialog.Controls.Add($ui.Groups)
+    $ui.Excluded = Add-Label '' 20 319 580 23 9 $false $dialog
+    $null = Add-Label '目标高度（px）' 20 353 109 26 10 $false $dialog
+    $ui.Target = [Windows.Forms.ComboBox]::new()
+    $ui.Target.AccessibleName = '目标高度（像素）'
+    $ui.Target.DropDownStyle = 'DropDownList'
+    $ui.Target.SetBounds(134, 349, 107, 30)
+    $ui.Target.Items.AddRange([object[]]@('1080','1440','2160','2880'))
+    $dialog.Controls.Add($ui.Target)
+    $ui.Summary = Add-Label '正在统计图片…' 20 386 580 26 10 $false $dialog
+    $ui.Start = Add-Button '整组高清化' 465 346 135 {
+        $group = $ui.Groups.SelectedItems[0].Tag
+        Invoke-UpscaleAction $ui 'start' @{ group = $group.id; height = [int]$ui.Target.SelectedItem; token = $group.token }
+    }.GetNewClosure() $dialog
+    $ui.Start.BackColor = $open.BackColor
+    $ui.Start.ForeColor = $open.ForeColor
+    $ui.Progress = [Windows.Forms.ProgressBar]::new()
+    $ui.Progress.SetBounds(20, 424, 580, 14)
+    $dialog.Controls.Add($ui.Progress)
+    $ui.Status = Add-Label '' 20 448 580 48 10 $false $dialog
+    $ui.Cancel = Add-Button '取消本批' 20 503 110 { Invoke-UpscaleAction $ui 'cancel' @{} }.GetNewClosure() $dialog
+    $ui.Details = Add-Button '失败明细' 140 503 110 {
+        $details = [Windows.Forms.Form]::new()
+        $details.Text = '高清化失败明细'
+        $details.StartPosition = 'CenterParent'
+        $details.Size = [Drawing.Size]::new(600, 350)
+        $box = [Windows.Forms.TextBox]::new()
+        $box.Multiline = $true
+        $box.ReadOnly = $true
+        $box.ScrollBars = 'Vertical'
+        $box.Dock = 'Fill'
+        $box.Text = $ui.Job.issues -join [Environment]::NewLine
+        $details.Controls.Add($box)
+        try { $null = $details.ShowDialog($dialog) } finally { $details.Dispose() }
+    }.GetNewClosure() $dialog
+    $null = Add-Button '关闭' 494 503 106 { $dialog.Close() }.GetNewClosure() $dialog
+    $ui.Groups.Add_SelectedIndexChanged({ Set-UpscaleSelection $ui -Recommend }.GetNewClosure())
+    $ui.Target.Add_SelectedIndexChanged({ Set-UpscaleSelection $ui }.GetNewClosure())
+    Set-UpscaleSelection $ui
+    $ui.Scan = Send-Local $ui.Port '/api/upscale/catalog'
+    $ui.Poll = Send-Local $ui.Port '/api/upscale/status'
+    $poll = [Windows.Forms.Timer]::new()
+    $poll.Interval = 500
+    $poll.Add_Tick({
+        try { Read-UpscaleDialog $ui }
+        catch { $ui.Status.Text = $_.Exception.Message; Set-UpscaleSelection $ui }
+    }.GetNewClosure())
+    $poll.Start()
+    try { $null = $dialog.ShowDialog($form) }
+    finally {
+        $poll.Stop()
+        $poll.Dispose()
+        foreach ($pending in @($ui.Scan, $ui.Poll, $ui.Command)) {
+            if ($pending) {
+                $pending.Cancel.Cancel()
+                try { $null = Receive-Local $pending } catch { }
+            }
+        }
+        $dialog.Dispose()
+    }
+}
+
 $null = Add-Label '娱乐档案' 24 20 220 36 19 $true
 $versionText = Add-Label '' 302 24 274 36 9
 $versionText.TextAlign = 'TopRight'
 $statusText = Add-Label '正在检查服务…' 24 73 552 28 15 $true
 $messageText = Add-Label '' 24 108 552 43
-$start = Add-Button '启动' 24 153 100 { $session.OpenWhenReady = $true; Start-Archive }
+$start = Add-Button '启动' 24 153 100 { $session.OpenWhenReady = !$env:GRDAG_NO_BROWSER; Start-Archive }
 $open = Add-Button '打开档案网页' 136 153 134 { Open-Archive }
 $open.BackColor = [Drawing.Color]::FromArgb(28, 92, 180)
 $open.ForeColor = [Drawing.Color]::White
 $restart = Add-Button '重启' 282 153 88 { Stop-Archive 'restart' }
 $stop = Add-Button '停止' 382 153 88 { Stop-Archive }
+$upscale = Add-Button '大图高清化' 482 153 96 { Show-Upscale }
 Add-Divider 208
 $null = Add-Label '程序更新' 24 224 170 26 12 $true
 $updateText = Add-Label '' 24 257 552 44
@@ -374,6 +668,21 @@ function Update-Window {
         if ($after -eq 'exit') { $session.MayClose = $true; $form.Close(); return }
         if ($after -eq 'restart') { Start-Archive }
     }
+    $startupTimedOut = !$session.Service.Verified -and $session.Launch -and
+                       ([DateTime]::Now - $session.Launch.StartTime).TotalSeconds -gt 12
+    if ($session.CloseWhenReady -and !$update.Active) {
+        if ($session.Service.Verified) {
+            $session.CloseWhenReady = $false
+            Stop-Archive 'exit'
+        } elseif ($startupTimedOut) {
+            $session.CloseWhenReady = $false
+            Stop-Archive 'exit' -Force
+        } elseif (!$session.Launch -and !$session.Service) {
+            $session.MayClose = $true
+            $form.Close()
+            return
+        }
+    }
     if ($session.Live -and $session.OpenWhenReady -and !$update.Active -and !$session.StopAt) {
         $session.OpenWhenReady = $false
         Open-Archive
@@ -387,6 +696,7 @@ function Update-Window {
     if ($update.Active) { $statusText.Text = '正在更新' }
     elseif ($timedOut) { $statusText.Text = '仍在等待服务停止'; $messageText.Text = '后台长时间无响应时，可强制结束。' }
     elseif ($session.StopAt) { $statusText.Text = '正在停止服务' }
+    elseif ($startupTimedOut) { $statusText.Text = '服务启动超时'; $messageText.Text = '可结束本次启动，再查看日志或重试。' }
     elseif ($session.Live) {
         $statusText.Text = if ($session.Service.Stop) { '服务正在运行' } else { '旧版后台正在运行' }
         $statusText.ForeColor = [Drawing.Color]::FromArgb(17, 112, 77)
@@ -405,44 +715,49 @@ function Update-Window {
     $busy = $update.Active -or $session.Network -or $session.StopAt
     $start.Enabled = !$busy -and !$session.Service -and !$session.Launch
     $open.Enabled = $session.Live -and !$update.Active -and !$session.StopAt
+    $upscale.Enabled = $open.Enabled
     $stop.Enabled = !$busy -and [bool]$session.Service.Verified
     $restart.Enabled = $stop.Enabled
     $check.Enabled = $session.Live -and !$busy -and $running -eq $disk -and [bool]$session.Service.Stop
     $install.Enabled = $check.Enabled -and [bool]$session.Release -and $session.ReleaseFor -eq $session.Service.Instance
     $notes.Enabled = $install.Enabled
-    $force.Visible = !$update.Active -and !$session.Network -and [bool]$session.Service.Verified -and
-                     ($timedOut -or (!$session.Live -and !$session.StopAt))
+    $force.Visible = !$update.Active -and !$session.Network -and
+                     ($startupTimedOut -or ($session.Service.Verified -and ($timedOut -or (!$session.Live -and !$session.StopAt))))
 }
 
 $timer = [Windows.Forms.Timer]::new()
 $timer.Interval = 420
 $timer.Add_Tick({
     $timer.Stop()
-    try { Update-Window } catch { $session.Issue = $_.Exception.Message; $messageText.Text = $session.Issue }
+    try {
+        Update-Window
+        if ($session.DiscoverOnOpen -and !$session.MayClose -and !$session.StopAt -and
+            (!$session.Service -or $session.Service.Verified) -and !(Get-UpdateStatus).Active) {
+            $session.DiscoverOnOpen = $false
+            Start-Archive -DiscoverOnly:$NoAutoStart
+        }
+    } catch { $session.Issue = $_.Exception.Message; $messageText.Text = $session.Issue }
     finally { if (!$session.MayClose) { $timer.Start() } }
 })
-$form.Add_Shown({
-    try {
-        Refresh-Service
-        if (!$session.Service) {
-            $session.Service = Find-LegacyService
-            $session.Live = [bool]$session.Service
-        }
-        if (!$NoAutoStart -and !$session.Service) { Start-Archive }
-        Update-Window
-    } catch { $session.Issue = $_.Exception.Message; $messageText.Text = $session.Issue }
-    finally { $timer.Start() }
-})
+$form.Add_Shown({ $timer.Start() })
 $form.Add_FormClosing({
     param($sender, $eventArgs)
     if ($session.MayClose) { return }
     if ((Get-UpdateStatus).Active -or $session.Network) {
         $eventArgs.Cancel = $true
         $messageText.Text = '正在完成更新操作，请稍候。'
-    } elseif ($session.StopAt -or $session.Launch -or $session.Service) {
+    } elseif ($session.StopAt) {
         $eventArgs.Cancel = $true
-        if ($session.Service.Verified) { Stop-Archive 'exit' }
-        elseif (!$session.StopAt) { $messageText.Text = '正在确认后台状态，请稍候。' }
+        $session.AfterStop = 'exit'
+    } elseif ($session.Service.Verified) {
+        $eventArgs.Cancel = $true
+        try { Stop-Archive 'exit' }
+        catch { $session.Issue = $_.Exception.Message }
+    } elseif ($session.Launch -or $session.Service) {
+        $eventArgs.Cancel = $true
+        $session.CloseWhenReady = $true
+        $session.OpenWhenReady = $false
+        $messageText.Text = '正在等待后台启动完成。'
     }
 })
 try { [Windows.Forms.Application]::Run($form) }
@@ -455,4 +770,5 @@ finally {
     $mutex.ReleaseMutex()
     $mutex.Dispose()
     $form.Dispose()
+    if ($appIcon) { $appIcon.Dispose() }
 }

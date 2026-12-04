@@ -13,7 +13,7 @@
     const intro = summary.length > 260 ? `${esc(summary.slice(0, 260))}…<details class="im-summary-more"><summary>展开完整简介</summary><p>${esc(summary)}</p></details>` : esc(summary);
     return `<div class="im-art">
       <div class="im-poster"><div class="im-poster-empty"><span>${esc(labels.category)}</span><small>暂无封面</small></div>
-        ${work.coverUrl ? `<img src="${esc(work.coverUrl)}" alt="《${esc(work.title)}》封面" decoding="async" data-im-poster>` : ""}</div>
+        ${work.coverUrl ? `<img src="${esc(work.coverUrl)}" alt="《${esc(work.title)}》封面" decoding="sync" data-im-poster>` : ""}</div>
       ${labels.series ? `<p class="im-series-caption"><span>所属系列</span>${esc(labels.series)}</p>` : ""}
     </div>
     <div class="im-copy">
@@ -44,7 +44,7 @@
     const statusOptions = Object.entries(labels.statusOptions || {}).filter(([key]) => key !== "not_started");
     const info = rows => rows.map(([key, value]) => `<div><dt>${esc(key)}</dt><dd>${esc(value)}</dd></div>`).join("");
     const sourceUrl = /^https?:\/\//i.test(work.source?.url || "") ? work.source.url : "";
-    return `<div class="im-art"><div class="im-poster"><div class="im-poster-empty"><span>${esc(labels.category)}</span><small>暂无封面</small></div>${work.coverUrl ? `<img src="${esc(work.coverUrl)}" alt="《${esc(work.title)}》封面" decoding="async" data-im-poster>` : ""}</div>${labels.series ? `<p class="im-series-caption"><span>所属系列</span>${esc(labels.series)}</p>` : ""}</div>
+    return `<div class="im-art"><div class="im-poster"><div class="im-poster-empty"><span>${esc(labels.category)}</span><small>暂无封面</small></div>${work.coverUrl ? `<img src="${esc(work.coverUrl)}" alt="《${esc(work.title)}》封面" decoding="sync" data-im-poster>` : ""}</div>${labels.series ? `<p class="im-series-caption"><span>所属系列</span>${esc(labels.series)}</p>` : ""}</div>
       <div class="im-copy"><p class="im-eyebrow">个人典藏 <span>／</span> ${esc([labels.category, work.year].filter(Boolean).join(" · "))}</p>
         <h1 id="immersiveTitle" class="im-title">${esc(work.title)}</h1>${work.originalTitle && work.originalTitle !== work.title ? `<p class="im-original">${esc(work.originalTitle)}</p>` : ""}
         ${creators.length ? `<div class="im-creators">${creators.map(person => `<span>${esc(person.role)} ${esc(person.name)}</span>`).join("<i>·</i>")}</div>` : ""}
@@ -73,10 +73,137 @@
     const music = ArchiveV2.audioPlayer;
     const experienceImages = ArchiveV2.gallery.create(root, notify);
     let session = null, lastSession = null, origin = null, closeCompletion = null;
+    let categoryDetail = null, categoryArchive = "", categoryPosition = null;
+    const categoryPreferences = {typeSize:1, filmDrafts:new Map(), reactions:new Map(), commentWrites:new Set()};
+    try {
+      const typeSize = localStorage.getItem("grdag_category_type_size");
+      if (["0", "1", "2"].includes(typeSize)) categoryPreferences.typeSize = Number(typeSize);
+    } catch (_) {}
     let inertBefore = [], overflowBefore = "", scrollRestorationBefore = "auto", transitionPending = false;
     const historyState = () => history.state?.archiveImmersive;
     const ownsHistory = () => session && historyState()?.token === session.token;
     const catalogState = {query:"",category:"all",edge:0,edgeFrame:0,edgeAt:0};
+
+    /* 共享元素封面转场：若浏览器支持 View Transitions 且未开启减弱动态，平滑 Morph；否则同步直接切换。 */
+    const COVER_VT_NAME = "pea-cover";
+    let coverVtSeq = 0;
+    let activeCoverVtPromise = null;
+    const supportsViewTransition = () =>
+      typeof document?.startViewTransition === "function" &&
+      !globalThis.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches;
+    const visibleCoverBox = img => {
+      if (!img?.style || img.hidden || img.complete === false || img.naturalWidth === 0) return false;
+      const rect = img.getBoundingClientRect?.();
+      if (!rect || rect.width <= 0 || rect.height <= 0) return false;
+      const vw = globalThis.innerWidth || 0, vh = globalThis.innerHeight || 0;
+      return !vw || !vh || (rect.bottom > 0 && rect.right > 0 && rect.top < vh && rect.left < vw);
+    };
+    const clearCoverVtNames = (...extras) => {
+      document.querySelectorAll?.("[data-pea-vt-cover]")?.forEach?.(node => {
+        if (node?.style) node.style.viewTransitionName = "";
+        node?.removeAttribute?.("data-pea-vt-cover");
+      });
+      for (const extra of extras) {
+        if (extra?.style) {
+          extra.style.viewTransitionName = "";
+          extra.removeAttribute?.("data-pea-vt-cover");
+        }
+      }
+    };
+    const tagCoverVt = img => {
+      if (!img?.style) return null;
+      img.decoding = "sync";
+      img.style.viewTransitionName = COVER_VT_NAME;
+      img.setAttribute?.("data-pea-vt-cover", "1");
+      return img;
+    };
+    const findOriginCoverImg = entityId => {
+      if (!entityId || typeof document?.querySelectorAll !== "function") return null;
+      const idText = String(entityId);
+      const candidates = [];
+      document.querySelectorAll("#wall .exhibit-work, #wall .card").forEach(card => {
+        if (card?.dataset?.id === idText) {
+          const img = card.querySelector?.(".exhibit-cover img");
+          if (img) candidates.push(img);
+        }
+      });
+      const homeView = document.querySelector?.("#homeView");
+      if (homeView && !homeView.hidden) {
+        homeView.querySelectorAll?.("[data-home-id], [data-collection-work]").forEach(node => {
+          if (node?.dataset?.homeId === idText || node?.dataset?.collectionWork === idText) {
+            const heroCard = node.closest?.(".collection-hero");
+            if (heroCard) {
+              const posterImg = heroCard.querySelector?.(".collection-hero-poster img");
+              if (posterImg) candidates.push(posterImg);
+              const directImg = heroCard.querySelector?.(":scope > img:not(.collection-hero-backdrop)");
+              if (directImg) candidates.push(directImg);
+            }
+            const img = node.querySelector?.("img");
+            if (img) candidates.push(img);
+          }
+        });
+      }
+      document.querySelectorAll?.("#journeyCollection [data-collection-work]").forEach(node => {
+        if (node?.dataset?.collectionWork === idText) {
+          const img = node.querySelector?.("img");
+          if (img) candidates.push(img);
+        }
+      });
+      return candidates.find(visibleCoverBox) || candidates.find(img => img && !img.hidden && img.naturalWidth !== 0) || null;
+    };
+    const findImmersiveCoverImg = () => {
+      if (!root?.querySelector) return null;
+      const dramaHero = root.querySelector('.im-category-detail:not([hidden]) .film-lead [data-im-poster]:not(.backfill)');
+      if (visibleCoverBox(dramaHero)) return dramaHero;
+      const categoryPoster = root.querySelector(".im-category-detail:not([hidden]) [data-im-poster]:not(.backfill)");
+      if (visibleCoverBox(categoryPoster)) return categoryPoster;
+      const cardPoster = root.querySelector(".im-poster > img[data-im-poster]");
+      if (visibleCoverBox(cardPoster)) return cardPoster;
+      return root.querySelector(".im-poster > img[data-im-poster]") || dramaHero || categoryPoster || null;
+    };
+    const runCoverViewTransition = ({ prepareSource, applyDom, prepareTarget }) => {
+      if (!supportsViewTransition()) {
+        applyDom(false);
+        return;
+      }
+      clearCoverVtNames();
+      const srcImg = typeof prepareSource === "function" ? prepareSource() : null;
+      if (!srcImg) {
+        applyDom(false);
+        return;
+      }
+      const vtSeq = ++coverVtSeq;
+      tagCoverVt(srcImg);
+      let dstImg = null;
+      document.documentElement?.classList?.add("is-cover-vt");
+      try {
+        let markFinished = null;
+        activeCoverVtPromise = new Promise(res => { markFinished = res; });
+        const vt = document.startViewTransition(() => {
+          clearCoverVtNames(srcImg);
+          applyDom(true);
+          dstImg = typeof prepareTarget === "function" ? prepareTarget() : null;
+          if (dstImg) tagCoverVt(dstImg);
+        });
+        Promise.resolve(vt?.finished).finally(() => {
+          if (vtSeq !== coverVtSeq) {
+            markFinished?.();
+            return;
+          }
+          activeCoverVtPromise = null;
+          clearCoverVtNames(srcImg, dstImg);
+          document.documentElement?.classList?.remove("is-cover-vt");
+          markFinished?.();
+        });
+      } catch (_) {
+        if (vtSeq === coverVtSeq) {
+          activeCoverVtPromise = null;
+          clearCoverVtNames(srcImg, dstImg);
+          document.documentElement?.classList?.remove("is-cover-vt");
+        }
+        applyDom(false);
+      }
+    };
     const entityIndex = () => {
       if (!session?.entities?.length) return 0;
       const current = session.entities.findIndex(item => item.id === (session.seriesId || session.currentId));
@@ -87,7 +214,9 @@
 
     function viewControls() {
       const bright = backgroundTone === "bright";
-      return `<div class="im-toolbar-controls"><button type="button" class="im-button im-brightness" data-im-action="brightness" aria-label="明亮背景" aria-pressed="${bright}" title="背景：${bright ? "明亮，点击切换为柔和" : "柔和，点击切换为明亮"}"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2M5 5l1.5 1.5M17.5 17.5L19 19M19 5l-1.5 1.5M6.5 17.5L5 19"/></svg><span>${bright ? "明亮" : "柔和"}</span></button>
+      const queueOpen = root.classList.contains("filmstrip-pinned") || root.classList.contains("filmstrip-open");
+      return `<div class="im-toolbar-controls"><button type="button" class="im-button im-queue-btn" data-im-action="film-reveal" aria-label="浏览队列" aria-pressed="${queueOpen}" title="显示或隐藏底部浏览队列">队列</button>
+        <button type="button" class="im-button im-brightness" data-im-action="brightness" aria-label="明亮背景" aria-pressed="${bright}" title="背景：${bright ? "明亮，点击切换为柔和" : "柔和，点击切换为明亮"}"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2M5 5l1.5 1.5M17.5 17.5L19 19M19 5l-1.5 1.5M6.5 17.5L5 19"/></svg><span>${bright ? "明亮" : "柔和"}</span></button>
         <button type="button" class="im-button im-music-toggle" data-im-action="music" aria-label="打开音乐播放列表" title="音乐播放列表"><span aria-hidden="true">♫</span><span class="im-music-label">音乐</span></button>
         <div class="im-surfaces" role="group" aria-label="沉浸呈现方式"><button type="button" class="im-button" data-im-action="overlay" aria-pressed="${session.surface === "overlay"}">浮层</button><button type="button" class="im-button" data-im-action="fullscreen" aria-pressed="${session.surface === "fullscreen"}">全屏展厅</button></div></div>`;
     }
@@ -158,6 +287,7 @@
       history.scrollRestoration = "manual";
       inertBefore = mainRoots().map(node => [node, node.inert]);
       inertBefore.forEach(([node]) => { node.inert = true; });
+      document.body.classList?.add("immersive-open");
     }
     function writeHistory(push = false) {
       if (!session) return;
@@ -167,19 +297,37 @@
     }
     function end() {
       if (!session) return;
-      lastSession = { ...session, ids: session.ids.slice() };
-      session = null; transitionPending = false; loader.cancel(); seriesBackgrounds.cancel();
-      stopFilmEdge();root.classList.remove("filmstrip-open");
-      experienceImages.reset();
-      music.close();
-      root.hidden = true; root.innerHTML = "";
-      inertBefore.forEach(([node, value]) => { node.inert = value; }); inertBefore = [];
-      document.body.style.overflow = overflowBefore;
-      history.scrollRestoration = scrollRestorationBefore;
-      restoreOrigin(origin);
-      const completion = closeCompletion;
-      closeCompletion = null;
-      if (completion) requestAnimationFrame(completion);
+      const closingWorkId = session.page === "work" ? session.currentId : null;
+      const closingOrigin = origin;
+      const teardownDom = () => {
+        lastSession = { ...session, ids: session.ids.slice() };
+        session = null; transitionPending = false; loader.cancel(); seriesBackgrounds.cancel();
+        cancelCoverProbe();
+        disposeCategoryDetail();
+        categoryPosition = null; categoryArchive = "";
+        stopFilmEdge();root.classList.remove("filmstrip-open");
+        delete root.dataset.coverVtEntered;
+        experienceImages.reset();
+        music.close();
+        root.hidden = true; root.innerHTML = "";
+        inertBefore.forEach(([node, value]) => { node.inert = value; }); inertBefore = [];
+        document.body.classList?.remove("immersive-open");
+        document.body.style.overflow = overflowBefore;
+        history.scrollRestoration = scrollRestorationBefore;
+        restoreOrigin(closingOrigin);
+        const completion = closeCompletion;
+        closeCompletion = null;
+        if (completion) requestAnimationFrame(completion);
+      };
+      if (!closingWorkId || !supportsViewTransition()) {
+        teardownDom();
+        return;
+      }
+      runCoverViewTransition({
+        prepareSource: () => findImmersiveCoverImg(),
+        applyDom: teardownDom,
+        prepareTarget: () => findOriginCoverImg(closingWorkId),
+      });
     }
     function reconcile() {
       if (session?.seriesId) {
@@ -203,8 +351,17 @@
     }
     function bindPosters() {
       root.querySelectorAll("[data-im-poster]").forEach(poster => {
+        const syncAspect = () => {
+          if (!poster.naturalWidth || !poster.naturalHeight) return;
+          const box = poster.closest?.(".im-poster, .ims-member-cover");
+          if (box) box.dataset.aspect = (poster.naturalWidth / poster.naturalHeight) > 0.9 ? "wide" : "portrait";
+        };
+        poster.onload = syncAspect;
         poster.onerror = () => { poster.hidden = true; };
-        if (poster.complete && !poster.naturalWidth) poster.hidden = true;
+        if (poster.complete) {
+          if (!poster.naturalWidth) poster.hidden = true;
+          else syncAspect();
+        }
       });
     }
     function focus(action, memberId) {
@@ -252,20 +409,25 @@
     }
     function render(focusAction = "close") {
       if (!reconcile()) { end(); return; }
+      delete root.dataset.coverVtEntered;
       experienceImages.closeViewer();
       loader.cancel(); seriesBackgrounds.cancel();
+      cancelCoverProbe();
+      disposeCategoryDetail();
       root.dataset.surface = session.surface; root.dataset.background = "default"; root.hidden = false;
       root.dataset.backgroundTone = backgroundTone;
+      root.setAttribute("aria-labelledby", "immersiveTitle");
       if (session.page === "series") { renderSeries(focusAction); return; }
       root.dataset.view = "work";
       const settings = getBackgroundSettings();
-      root.dataset.workLayout = settings.work_detail_layout === "exhibit" ? "exhibit" : "card";
       const work = getWork(session.currentId);
       const labels = getLabels(work);
+      const categoryEnabled = settings.work_detail_layout === "feature";
+      const categorySupported = supportsCategoryDetail(work, settings);
+      if (!categorySupported || categoryArchive !== work.id) categoryArchive = "";
+      root.dataset.workLayout = settings.work_detail_layout === "exhibit" || categoryEnabled && !categorySupported ? "exhibit" : "card";
       const index = session.ids.indexOf(session.currentId);
-      const memberBrowse = !!session.seriesId;
-      const previous = !memberBrowse && session.entities?.length ? entityIndex() > 0 : getWork(ArchiveV2.browse.adjacent(session, -1));
-      const next = !memberBrowse && session.entities?.length ? entityIndex() < session.entities.length - 1 : getWork(ArchiveV2.browse.adjacent(session, 1));
+      const { previous, next } = workNavigationState();
       const source = session.seriesId ? getSeries(session.seriesId).name : session.source || "当前筛选结果";
       root.dataset.surface = session.surface;
       root.hidden = false;
@@ -273,7 +435,8 @@
         <div class="im-scene" aria-hidden="true" data-background="default"></div><div class="im-shade" aria-hidden="true"></div>
         <header class="im-toolbar"><div class="im-toolbar-start"><button type="button" class="im-button im-return" data-im-action="close">${session.seriesId ? `← 返回系列<span class="im-return-name"> · ${esc(source)}</span>` : "← 返回作品库"}</button></div>
           <div class="im-location" aria-live="polite"><span>${esc(source)}</span><strong>${session.entities?.length ? `${entityIndex() + 1} <i>/</i> ${session.entities.length}` : `${index + 1} <i>/</i> ${session.ids.length}`}</strong></div>
-          <div class="im-toolbar-controls"><button type="button" class="im-button im-edit" data-im-action="edit" aria-label="编辑作品" title="编辑作品">编辑</button>${viewControls()}</div></header>
+          <div class="im-toolbar-controls">${categorySupported ? '<button type="button" class="im-button im-category-toggle" data-im-action="category-archive" hidden>完整档案</button>' : ""}<button type="button" class="im-button im-edit" data-im-action="edit" aria-label="编辑作品" title="编辑作品">编辑</button>${viewControls()}</div></header>
+        ${categorySupported ? '<div class="im-category-detail" hidden></div>' : ""}
         <div class="im-scroll"><article class="im-card">${completeWorkContent(work, labels, getSeriesLinks(work))}</article></div>
         <button type="button" class="im-side-arrow im-side-prev" data-im-action="previous" ${previous ? "" : "disabled"} aria-label="前一个展示项目">‹</button><button type="button" class="im-side-arrow im-side-next" data-im-action="next" ${next ? "" : "disabled"} aria-label="下一个展示项目">›</button>
         <div class="im-filmstrip" data-im-filmstrip></div><button type="button" class="im-film-reveal" data-im-action="film-reveal" data-film-reveal aria-label="显示浏览队列"></button>
@@ -283,13 +446,200 @@
       experienceImages.mount(work, sortedRecords(work));
       const scene = root.querySelector(".im-scene");
       renderFilmstrip();
-      loader.load(work, (image, kind) => paint(scene, image, kind), settings, {startUrl:session.startUrl});
+      syncCategoryCover(work, labels);
+      let vtPromise = null;
+      const paintWithVtGuard = (image, kind) => {
+        if (kind === "dedicated" && vtPromise) {
+          const seq = coverVtSeq;
+          vtPromise.finally(() => {
+            if (seq === coverVtSeq && session?.currentId === work.id && scene.isConnected) {
+              paint(scene, image, kind);
+            }
+          });
+          return;
+        }
+        paint(scene, image, kind);
+      };
+      vtPromise = activeCoverVtPromise;
+      loader.load(work, paintWithVtGuard, settings, {startUrl:session.startUrl});
       session.startUrl = "";
       requestAnimationFrame(() => {
         if (!session) return;
-        const target = root.querySelector(`[data-im-action="${focusAction}"]:not([disabled])`) || root.querySelector('[data-im-action="close"]');
+        if (root.querySelector(".comments-open")) return;
+        const target = [...root.querySelectorAll(`[data-im-action="${focusAction}"]:not([disabled])`)]
+          .find(button => button.getClientRects().length) || root.querySelector('[data-im-action="close"]');
         target?.focus({ preventScroll: true });
       });
+    }
+    let coverProbe = null;
+    let coverProbeImage = null;
+    function cancelCoverProbe() {
+      if (coverProbe) {
+        coverProbe.onload = null;
+        coverProbe.onerror = null;
+        coverProbe = null;
+      }
+      coverProbeImage = null;
+    }
+    function disposeCategoryDetail() {
+      if (!categoryDetail) return;
+      categoryPosition = { id: categoryDetail.id, position: categoryDetail.capture() };
+      categoryDetail.destroy();
+      categoryDetail = null;
+    }
+    function updateCategoryPane(archiveOpen) {
+      const host = root.querySelector(".im-category-detail");
+      const scroller = root.querySelector(".im-scroll");
+      const toggle = root.querySelector("[data-im-action='category-archive']");
+      if (host) host.hidden = archiveOpen;
+      if (scroller) scroller.hidden = !archiveOpen;
+      if (toggle) {
+        toggle.hidden = false;
+        toggle.textContent = archiveOpen ? "分类特色" : "完整档案";
+      }
+      root.dataset.workLayout = archiveOpen ? "card" : "feature";
+      root.setAttribute("aria-labelledby", archiveOpen ? "immersiveTitle" : "category-work-title");
+    }
+    function toggleCategoryArchive(archiveOpen, record = false) {
+      if (!categoryDetail) return;
+      categoryArchive = archiveOpen ? categoryDetail.id : "";
+      updateCategoryPane(archiveOpen);
+      if (record) {
+        const input = root.querySelector("[data-im-experience-content]");
+        input?.closest("[data-im-experience-form]")?.scrollIntoView({ block: "center" });
+        input?.focus({ preventScroll: true });
+      } else root.querySelector("[data-im-action='category-archive']")?.focus({ preventScroll: true });
+    }
+    function workNavigationState() {
+      const memberBrowse = !!session?.seriesId;
+      const previous = !memberBrowse && session?.entities?.length ? entityIndex() > 0 : !!getWork(ArchiveV2.browse.adjacent(session, -1));
+      const next = !memberBrowse && session?.entities?.length ? entityIndex() < session.entities.length - 1 : !!getWork(ArchiveV2.browse.adjacent(session, 1));
+      return { previous, next };
+    }
+    function supportsCategoryDetail(work, settings = getBackgroundSettings()) {
+      return settings.work_detail_layout === "feature" && !!ArchiveV2.categoryDetail?.categories?.has(work?.category);
+    }
+    function mountOrUpdateCategoryDetail(work, labels, { cover = coverProbeImage, coverOnly = false } = {}) {
+      const host = root.querySelector(".im-category-detail");
+      if (!host?.isConnected) return false;
+      const nav = workNavigationState();
+      if (categoryDetail && categoryDetail.id === work.id && typeof categoryDetail.update === "function") {
+        const updated = categoryDetail.update({
+          work: work.coverUrl ? work : { ...work, coverUrl: "" },
+          labels,
+          cover,
+          navigation: nav,
+          coverOnly,
+        });
+        if (updated) {
+          updateCategoryPane(categoryArchive === work.id);
+          return true;
+        }
+        disposeCategoryDetail();
+      }
+      if (categoryDetail) disposeCategoryDetail();
+      const archiveOpen = categoryArchive === work.id;
+      const categoryAnchor = categoryPosition?.id === work.id ? categoryPosition.position : null;
+      host.hidden = false;
+      categoryDetail = ArchiveV2.categoryDetail.mount({
+        host,
+        work: cover || work.coverUrl ? work : { ...work, coverUrl: "" },
+        labels,
+        cover,
+        position: archiveOpen && categoryAnchor ? { ...categoryAnchor, comments: null } : categoryAnchor,
+        navigation: nav,
+        preferences: categoryPreferences,
+        openArchive: record => toggleCategoryArchive(true, record),
+        saveComment: async (id, entry) => {
+          const mounted = categoryDetail;
+          const saved = await onAddExperience(id, entry);
+          if (saved && mounted === categoryDetail && session && !session.editing && session.currentId === id) {
+            refreshWorkPane();
+          }
+          return saved;
+        },
+        bindImages: bindPosters,
+        notify,
+      });
+      updateCategoryPane(archiveOpen);
+      return true;
+    }
+    function syncCategoryCover(work, labels) {
+      cancelCoverProbe();
+      if (!supportsCategoryDetail(work) || !ArchiveV2.categoryDetail?.mount) return;
+      if (!work.coverUrl || typeof Image !== "function") {
+        mountOrUpdateCategoryDetail(work, labels, { cover: null });
+        return;
+      }
+      const probe = new Image();
+      coverProbe = probe;
+      let settled = false;
+      const settle = (img, ok) => {
+        if (settled || coverProbe !== probe || !session || session.currentId !== work.id || session.page !== "work") return;
+        settled = true;
+        coverProbe = null;
+        coverProbeImage = ok && img?.naturalWidth > 0 ? img : null;
+        const latestWork = getWork(work.id) || work;
+        const latestLabels = getLabels(latestWork);
+        if (categoryDetail && categoryDetail.id === latestWork.id) {
+          mountOrUpdateCategoryDetail(latestWork, latestLabels, {
+            cover: coverProbeImage,
+            coverOnly: true,
+          });
+        } else {
+          mountOrUpdateCategoryDetail(latestWork, latestLabels, { cover: coverProbeImage });
+        }
+      };
+      probe.onload = () => settle(probe, true);
+      probe.onerror = () => settle(null, false);
+      probe.src = work.coverUrl;
+      if (probe.complete) {
+        settle(probe, probe.naturalWidth > 0);
+        return;
+      }
+      // 不等待沉浸背景图或封面慢加载完才显示分类特色页：先以 2:3 比例即时挂载，待尺寸就绪后再按真实比例无感校准。
+      mountOrUpdateCategoryDetail(work, labels, { cover: null });
+    }
+    function refreshWorkPane() {
+      if (!session || session.editing || session.page !== "work") return false;
+      const settings = getBackgroundSettings();
+      const work = getWork(session.currentId);
+      const card = root.querySelector(".im-card");
+      const scroller = root.querySelector(".im-scroll");
+      if (!work || !card || !scroller) { render(); return false; }
+      const labels = getLabels(work);
+      const categoryEnabled = supportsCategoryDetail(work, settings);
+      const hasCategoryHost = !!root.querySelector(".im-category-detail");
+      if (categoryEnabled !== hasCategoryHost) {
+        render();
+        return true;
+      }
+      const scroll = scroller.scrollTop || 0;
+      card.innerHTML = completeWorkContent(work, labels, getSeriesLinks(work));
+      bindPosters();
+      mountMusic();
+      experienceImages.mount(work, sortedRecords(work));
+      renderFilmstrip();
+      const nav = workNavigationState();
+      const prevArrow = root.querySelector('.im-side-prev');
+      const nextArrow = root.querySelector('.im-side-next');
+      if (prevArrow) prevArrow.disabled = !nav.previous;
+      if (nextArrow) nextArrow.disabled = !nav.next;
+      if (categoryEnabled) {
+        if (categoryArchive !== work.id) categoryArchive = "";
+        if (categoryDetail && categoryDetail.id === work.id) {
+          const validCover = coverProbeImage && coverProbeImage.src && work.coverUrl && coverProbeImage.naturalWidth > 0 ? coverProbeImage : null;
+          mountOrUpdateCategoryDetail(work, labels, { cover: validCover });
+        } else {
+          syncCategoryCover(work, labels);
+        }
+      } else {
+        disposeCategoryDetail();
+        root.dataset.workLayout = settings.work_detail_layout === "exhibit" ? "exhibit" : "card";
+        root.setAttribute("aria-labelledby", "immersiveTitle");
+      }
+      scroller.scrollTop = scroll;
+      return true;
     }
     function navigateEntities(offset) {
       if (!session?.entities?.length) return false;
@@ -331,6 +681,7 @@
       const action = event.target.closest("[data-im-action]")?.dataset.imAction;
       if (!action || transitionPending) return;
       if (action === "close") close();
+      else if (action === "category-archive") toggleCategoryArchive(!categoryArchive);
       else if (action === "gallery") {
         const gallery = root.querySelector("[data-im-gallery]");
         gallery?.scrollIntoView({block:"start"});
@@ -350,7 +701,7 @@
       }
       else if (action === "manage-series" && session?.page === "series") {
         const id = session.seriesId;
-        close(() => onManageSeries(id));
+        onManageSeries(id);
       }
       else if (action === "save-rating" && session?.page === "work") {
         const score = Number(root.querySelector("[data-im-score-range]")?.value);
@@ -379,7 +730,10 @@
         filterMembers();
       }
       else if (action === "film-reveal") {
-        root.classList.toggle("filmstrip-open");
+        const nextOpen = !(root.classList.contains("filmstrip-pinned") && root.classList.contains("filmstrip-open"));
+        root.classList.toggle("filmstrip-pinned", nextOpen);
+        root.classList.toggle("filmstrip-open", nextOpen);
+        root.querySelector(".im-queue-btn")?.setAttribute("aria-pressed", String(nextOpen));
       }
       else if (action === "film-jump") {
         const button=event.target.closest("[data-im-film-id]"),id=button?.dataset.imFilmId;
@@ -431,7 +785,7 @@
     };
     root.onpointerout = event => {
       const edge=event.target.closest("[data-film-edge]");if(edge&&!edge.contains(event.relatedTarget))stopFilmEdge();
-      if(event.target.closest("[data-film-reveal]")&&!root.querySelector(".im-filmstrip")?.contains(event.relatedTarget))root.classList.remove("filmstrip-open");
+      if(event.target.closest("[data-film-reveal]")&&!root.classList.contains("filmstrip-pinned")&&!root.querySelector(".im-filmstrip")?.contains(event.relatedTarget))root.classList.remove("filmstrip-open");
       if (event.pointerType === "touch" || session?.page !== "series") return;
       const card = event.target.closest("[data-im-member]");
       if (card && !card.contains(event.relatedTarget)) seriesBackgrounds.resume();
@@ -443,22 +797,25 @@
       if (card) seriesBackgrounds.preview(getWork(card.dataset.imMember));
     };
     root.onfocusout = event => {
-      if(event.target.closest(".im-filmstrip")&&!root.querySelector(".im-filmstrip")?.contains(event.relatedTarget))root.classList.remove("filmstrip-open");
+      if(event.target.closest(".im-filmstrip")&&!root.classList.contains("filmstrip-pinned")&&!root.querySelector(".im-filmstrip")?.contains(event.relatedTarget))root.classList.remove("filmstrip-open");
       if (session?.page === "series" && event.target.closest("[data-im-member]")) seriesBackgrounds.resume();
     };
     root.onpointermove=event=>{
       if(event.pointerType==="touch")return;
       const rect=root.getBoundingClientRect();
       if(event.clientY>=rect.bottom-14)root.classList.add("filmstrip-open");
-      else if(!event.target.closest(".im-filmstrip,[data-film-reveal]"))root.classList.remove("filmstrip-open");
+      else if(!root.classList.contains("filmstrip-pinned")&&!event.target.closest(".im-filmstrip,[data-film-reveal]"))root.classList.remove("filmstrip-open");
     };
     root.onkeydown = event => {
       if (experienceImages.viewer()) {
         if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); experienceImages.closeViewer(); }
         return;
       }
-      if (event.key === "Escape" && root.classList.contains("filmstrip-open")) {
-        event.preventDefault(); event.stopPropagation(); root.classList.remove("filmstrip-open"); return;
+      if (event.key === "Escape" && (root.classList.contains("filmstrip-open") || root.classList.contains("filmstrip-pinned"))) {
+        event.preventDefault(); event.stopPropagation();
+        root.classList.remove("filmstrip-open", "filmstrip-pinned");
+        root.querySelector(".im-queue-btn")?.setAttribute("aria-pressed", "false");
+        return;
       }
       if (event.target.closest(".im-filmstrip")) {
         if(event.target.matches(".im-film-item")&&(event.key==="ArrowLeft"||event.key==="ArrowRight")){
@@ -485,16 +842,29 @@
     return {
       open(ids, currentId, surface = "overlay", source = "当前筛选结果", entities = null) {
         if (session) return;
-        root.classList.remove("filmstrip-open");
+        root.classList.remove("filmstrip-open", "filmstrip-pinned");
         catalogState.query="";catalogState.category="all";stopFilmEdge();
-        session = ArchiveV2.browse.create(ids, currentId, surface);
-        if (!session || !getWork(currentId)) { session = null; return; }
-        session.token = `${Date.now()}-${Math.random().toString(36).slice(2)}`; session.source = source; session.entities = entities;
-        origin = captureOrigin(currentId); lock(); render(); writeHistory(true);
+        const candidate = ArchiveV2.browse.create(ids, currentId, surface);
+        if (!candidate || !getWork(currentId)) return;
+        candidate.token = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+        candidate.source = source;
+        candidate.entities = entities;
+        runCoverViewTransition({
+          prepareSource: () => findOriginCoverImg(currentId),
+          applyDom: usingVt => {
+            session = candidate;
+            origin = captureOrigin(currentId);
+            lock();
+            render();
+            if (usingVt) root.dataset.coverVtEntered = "true";
+            writeHistory(true);
+          },
+          prepareTarget: () => findImmersiveCoverImg(),
+        });
       },
       openSeries(seriesId, surface = "overlay", matchedIds = null, entities = null) {
         if (session || !getSeries(seriesId)) return;
-        root.classList.remove("filmstrip-open");
+        root.classList.remove("filmstrip-open", "filmstrip-pinned");
         catalogState.query="";catalogState.category="all";stopFilmEdge();
         session = {seriesId, page:"series", currentId:null, ids:[], surface:surface === "fullscreen" ? "fullscreen" : "overlay", category:"all", query:"", matchedIds, entities,
           token:`${Date.now()}-${Math.random().toString(36).slice(2)}`};
@@ -547,10 +917,14 @@
         if (!session) return;
         if (session.editing) return;
         if (!reconcile()) { close(); return; }
-        if (session.page === "series") rememberSeries();
-        const action = document.activeElement?.dataset.imAction || "close";
-        const scroll = root.querySelector(".im-scroll")?.scrollTop || 0;
-        render(action); if (root.querySelector(".im-scroll")) root.querySelector(".im-scroll").scrollTop = scroll;
+        if (session.page === "series") {
+          rememberSeries();
+          const action = document.activeElement?.dataset.imAction || "close";
+          const scroll = root.querySelector(".im-scroll")?.scrollTop || 0;
+          render(action); if (root.querySelector(".im-scroll")) root.querySelector(".im-scroll").scrollTop = scroll;
+          return;
+        }
+        refreshWorkPane();
       },
     };
   }

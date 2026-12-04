@@ -58,12 +58,17 @@
     const homeAction = (work, label, className = "btn") => `<button class="${className}" data-home-action="immersive" data-home-id="${esc(work.id)}">${label}</button>`;
     const manage = '<button class="btn" data-home-action="manage">管理首页作品</button>';
     const cover = (work, eager) => image(work.coverUrl, eager);
-    hero.innerHTML = featured ? `<div class="collection-hero-grid"><article class="collection-hero">
-      ${cover(featured, true)}<div class="collection-hero-copy"><p class="collection-kicker">IN PROGRESS · ${esc(catLabel(featured.category))}${featured.year ? ` · ${esc(featured.year)}` : ""}</p>
+    const heroBgUrl = featured ? (featured.immersiveBackgroundUrls?.[0] || featured.immersiveBackgroundUrl || "") : "";
+    const heroHasWideBg = Boolean(heroBgUrl);
+    const heroBackdrop = featured ? (heroHasWideBg ? image(heroBgUrl, true) : (featured.coverUrl ? `<img class="collection-hero-backdrop" src="${esc(featured.coverUrl)}" alt="" loading="eager" decoding="async">` : "")) : "";
+    const heroPoster = featured && !heroHasWideBg && featured.coverUrl ? `<div class="collection-hero-poster">${cover(featured, true)}</div>` : "";
+    hero.innerHTML = featured ? `<div class="collection-hero-grid"><article class="collection-hero${heroPoster ? " has-poster-layout" : ""}">
+      ${heroBackdrop}<div class="collection-hero-copy"><p class="collection-kicker">IN PROGRESS · ${esc(catLabel(featured.category))}${featured.year ? ` · ${esc(featured.year)}` : ""}</p>
       <h1 id="homeTitle">${esc(featured.title || "未命名作品")}</h1>
       ${progress(featured) ? `<p class="collection-hero-note">${esc(progress(featured))}</p>` : ""}
       ${homeRecentRecord(featured)?.content ? `<p class="collection-hero-note">${esc(homeRecentRecord(featured).content)}</p>` : ""}
       <div class="collection-hero-actions">${homeAction(featured, "进入沉浸展厅 ↗", "btn btn-primary")}${manage}</div></div>
+      ${heroPoster}
       <span class="collection-hero-page">01 / ${String(active.length).padStart(2, "0")}</span>
     </article>${picks.length ? `<aside class="collection-picks" aria-label="最近拾起"><div class="collection-picks-head"><span class="collection-kicker">RECENTLY PICKED · 最近拾起</span><span>${String(picks.length).padStart(2, "0")}</span></div>
       ${picks.map(work => `<button class="collection-pick" data-home-action="immersive" data-home-id="${esc(work.id)}">${cover(work, true)}<span><small>${esc(catLabel(work.category))}${work.year ? ` · ${esc(work.year)}` : ""}</small><b>${esc(work.title || "未命名作品")}</b><small>${esc(work.lastExperienceAt || statusLabel(work))}</small></span></button>`).join("")}</aside>` : ""}</div>` :
@@ -80,8 +85,9 @@
     };
     const counts = mediaCounts(S.works);
     const recent = collect(S.works).experiences.filter(record => record.date).slice(0, 6);
-    feed.innerHTML = `${active.length ? `<section class="collection-block"><header class="collection-block-head"><div><span class="collection-kicker">IN PROGRESS · 继续体验</span><h2>故事还在继续</h2></div><button class="collection-link" data-collection-page="journey">查看我的历程 ↗</button></header><div class="collection-progress-grid">${active.slice(0, 6).map(progressCard).join("")}</div>
-      ${active.length > 6 ? `<details class="collection-more"><summary>其余 ${active.length - 6} 部进行中作品</summary><div class="collection-progress-grid">${active.slice(6).map(progressCard).join("")}</div></details>` : ""}</section>` : ""}
+    const restActive = active.slice(3);
+    feed.innerHTML = `${restActive.length ? `<section class="collection-block"><header class="collection-block-head"><div><span class="collection-kicker">IN PROGRESS · 继续体验</span><h2>故事还在继续</h2></div><button class="collection-link" data-collection-page="journey">查看我的历程 ↗</button></header><div class="collection-progress-grid">${restActive.slice(0, 6).map(progressCard).join("")}</div>
+      ${restActive.length > 6 ? `<details class="collection-more"><summary>其余 ${restActive.length - 6} 部进行中作品</summary><div class="collection-progress-grid">${restActive.slice(6).map(progressCard).join("")}</div></details>` : ""}</section>` : ""}
       <section class="collection-block"><header class="collection-block-head"><div><span class="collection-kicker">SEVEN MEDIA · 七种媒介</span><h2>每一种收藏，都有自己的展厅</h2></div><button class="collection-link" data-collection-category="all">浏览作品库 ↗</button></header>
         <div class="collection-world-grid">${Object.entries(counts).map(([key, count]) => `<button class="collection-world" data-collection-category="${key}"><i class="collection-dot" style="--media-color:${colors[key]}"></i><b>${esc(catLabel(key))}</b><span>${count}</span></button>`).join("")}</div></section>
       <section class="collection-block"><header class="collection-block-head"><div><span class="collection-kicker">RECENT MEMORIES · 最近的记忆</span><h2>收藏也有时间的温度</h2></div><button class="collection-link" data-collection-page="journey">完整历程 ↗</button></header>

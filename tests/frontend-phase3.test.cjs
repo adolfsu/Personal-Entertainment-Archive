@@ -127,3 +127,280 @@ test('all failed backgrounds fall back to cover and single images never schedule
   h.loader.load({immersiveBackgroundUrl:'https://example.com/old.jpg'}, h.display);
   h.images.at(-1).onload(); assert.equal(h.timers.size, 0);
 });
+
+test('immersive cover view transition morphs when startViewTransition is available and cleans up', async () => {
+  const originImg = {
+    hidden: false, complete: true, naturalWidth: 200,
+    style: { viewTransitionName: '' },
+    getBoundingClientRect: () => ({ width: 120, height: 180, top: 40, left: 40, bottom: 220, right: 160 }),
+    setAttribute() {}, removeAttribute() {},
+  };
+  const posterImg = {
+    hidden: false, complete: true, naturalWidth: 400, decoding: 'async',
+    style: { viewTransitionName: '' },
+    getBoundingClientRect: () => ({ width: 280, height: 420, top: 80, left: 100, bottom: 500, right: 380 }),
+    setAttribute() {}, removeAttribute() {},
+  };
+  const originCard = { dataset: { id: 'w1' }, querySelector: sel => sel === '.exhibit-cover img' ? originImg : null };
+  const rootClasses = new Set();
+  let vtCalls = 0, vtNameDuringSwapSrc = '', vtNameDuringSwapDst = '', finishResolve = null;
+  const mockRoot = {
+    hidden: true, innerHTML: '', dataset: {},
+    classList: { contains: () => false, remove() {}, toggle() {} },
+    setAttribute() {},
+    querySelector: sel => {
+      if (sel.includes('im-poster')) return posterImg;
+      if (sel === '.im-filmstrip') return null;
+      return { value: '', scrollTop: 0, append() {}, replaceChildren() {}, getBoundingClientRect() { return { bottom: 0 }; }, querySelectorAll: () => [], children: [] };
+    },
+    querySelectorAll: () => [],
+  };
+  const mockDocument = {
+    activeElement: { id: '', closest: () => null },
+    documentElement: { classList: { add: c => rootClasses.add(c), remove: c => rootClasses.delete(c) } },
+    body: { style: { overflow: '' }, classList: { add() {}, remove() {} } },
+    querySelector: () => null,
+    querySelectorAll: sel => sel.includes('#wall') ? [originCard] : [],
+    startViewTransition(cb) {
+      vtCalls++;
+      vtNameDuringSwapSrc = originImg.style.viewTransitionName;
+      cb();
+      vtNameDuringSwapDst = posterImg.style.viewTransitionName;
+      return { finished: new Promise(res => { finishResolve = res; }) };
+    },
+    dispatchEvent() {},
+  };
+  const ctx = vm.createContext({
+    URL, setTimeout, clearTimeout, setInterval, clearInterval,
+    innerWidth: 1280, innerHeight: 800,
+    requestAnimationFrame: cb => cb(),
+    cancelAnimationFrame() {},
+    history: { state: null, scrollRestoration: 'auto', pushState() {}, replaceState() {}, back() {} },
+    window: { addEventListener() {}, scrollY: 0 },
+    document: mockDocument,
+    matchMedia: () => ({ matches: false }),
+    Event: function(t) { this.type = t; },
+  });
+  for (const f of ['browse-session.js','immersive-background.js','work-gallery.js','series-immersive.js','immersive-audio.js','immersive.js']) {
+    vm.runInContext(fs.readFileSync(path.join(__dirname, '../web', f), 'utf8'), ctx);
+  }
+  ctx.ArchiveV2.backgrounds = { createLoader: () => ({ load() {}, cancel() {} }) };
+  ctx.ArchiveV2.seriesImmersive = { createBackgrounds: () => ({ cancel() {}, current: () => ({}) }) };
+  ctx.ArchiveV2.gallery = { create: () => ({ mount() {}, reset() {}, closeViewer() {}, viewer: () => null }), collect: () => null };
+  ctx.ArchiveV2.audioPlayer = { setTarget() {}, close() {}, destroy() {} };
+  const ctrl = ctx.ArchiveV2.immersive.create({
+    root: mockRoot,
+    getWork: id => (id === 'w1' || id === 'w2') ? { id, title: '测试作品', category: 'anime', status: 'active', coverUrl: '/c.jpg' } : null,
+    getWorks: () => [{ id: 'w1' }, { id: 'w2' }],
+    getLabels: () => ({ category: '动漫', status: '在看', recordStatus: s => s }),
+    captureOrigin: () => ({ view: 'archive', scrollY: 0 }),
+    restoreOrigin: () => {},
+    mainRoots: () => [],
+  });
+  ctrl.open(['w1', 'w2'], 'w1', 'fullscreen');
+  assert.equal(vtCalls, 1);
+  assert.equal(vtNameDuringSwapSrc, 'pea-cover');
+  assert.equal(vtNameDuringSwapDst, 'pea-cover');
+  assert.equal(originImg.style.viewTransitionName, '');
+  assert.equal(posterImg.decoding, 'sync');
+  assert.equal(rootClasses.has('is-cover-vt'), true);
+  assert.equal(mockRoot.dataset.coverVtEntered, 'true');
+  finishResolve();
+  await new Promise(r => setTimeout(r, 0));
+  assert.equal(posterImg.style.viewTransitionName, '');
+  assert.equal(rootClasses.has('is-cover-vt'), false);
+  // Keep coverVtEntered after vt.finished so .im-card does not replay @keyframes im-appear!
+  assert.equal(mockRoot.dataset.coverVtEntered, 'true');
+
+  // Navigating or closing clears coverVtEntered cleanly
+  ctrl.close();
+  assert.equal(vtCalls, 2);
+  assert.equal(ctrl.isOpen(), false);
+  assert.equal(mockRoot.dataset.coverVtEntered, undefined);
+  finishResolve();
+  await new Promise(r => setTimeout(r, 0));
+  assert.equal(originImg.style.viewTransitionName, '');
+
+  // Dedicated backdrop loads finishing mid-transition wait until vt.finished before hiding .im-art
+  let bgLoaderCb = null;
+  const mockScene = { isConnected: true, dataset: {}, children: [], append() {}, getBoundingClientRect() {}, replaceChildren() {} };
+  const origQuerySelector = mockRoot.querySelector;
+  mockRoot.querySelector = sel => sel === '.im-scene' ? mockScene : origQuerySelector(sel);
+  ctx.ArchiveV2.backgrounds = { createLoader: () => ({ load(work, cb) { bgLoaderCb = cb; }, cancel() {} }) };
+  const ctrlBg = ctx.ArchiveV2.immersive.create({
+    root: mockRoot,
+    getWork: id => id === 'w1' ? { id: 'w1', title: '测试作品', category: 'anime', status: 'active', coverUrl: '/c.jpg', immersiveBackgroundUrl: 'https://example.com/bg.jpg' } : null,
+    getWorks: () => [{ id: 'w1' }],
+    getLabels: () => ({ category: '动漫', status: '在看', recordStatus: s => s }),
+    captureOrigin: () => ({ view: 'archive', scrollY: 0 }),
+    restoreOrigin: () => {},
+    mainRoots: () => [],
+  });
+  ctrlBg.open(['w1'], 'w1', 'fullscreen');
+  bgLoaderCb({ src: 'https://example.com/bg.jpg', classList: { add() {}, remove() {}, contains: () => false }, addEventListener() {}, remove() {} }, 'dedicated');
+  assert.notEqual(mockScene.dataset.background, 'dedicated');
+  finishResolve();
+  await new Promise(r => setTimeout(r, 0));
+  assert.equal(mockScene.dataset.background, 'dedicated');
+  ctrlBg.close();
+  finishResolve();
+  await new Promise(r => setTimeout(r, 0));
+});
+
+test('categoryDetail mounts immediately even with pending dedicated background and refreshes in place', async () => {
+  const work = {
+    id: 'b1', title: '测试出版书', category: 'book', status: 'active', year: 2026,
+    coverUrl: '/covers/b1.jpg', immersiveBackgroundUrl: 'https://example.com/dedicated.jpg',
+    summary: '简介', experiences: [{ id: 'e1', date: '2026-12-01', status: 'active', content: '初读' }],
+  };
+  let savedCount = 0;
+  const host = {
+    isConnected: true, hidden: false, innerHTML: '', dataset: {},
+    classList: { contains: () => false, add() {}, remove() {}, toggle() {} },
+    closest: () => mockRoot,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+  };
+  const card = { innerHTML: '' };
+  const scroller = { hidden: true, scrollTop: 42 };
+  const sidePrev = { disabled: false }, sideNext = { disabled: false };
+  const toggleBtn = { hidden: true, textContent: '', focus() {} };
+  const mockRoot = {
+    hidden: true, innerHTML: '', dataset: {},
+    classList: { contains: () => false, remove() {}, toggle() {} },
+    setAttribute() {},
+    querySelector: sel => {
+      if (sel === '.im-category-detail') return host;
+      if (sel === '.im-card') return card;
+      if (sel === '.im-scroll') return scroller;
+      if (sel === '.im-side-prev') return sidePrev;
+      if (sel === '.im-side-next') return sideNext;
+      if (sel === "[data-im-action='category-archive']") return toggleBtn;
+      if (sel === '.im-scene') return { isConnected: true, dataset: {}, children: [], append() {}, getBoundingClientRect() {}, replaceChildren() {} };
+      return null;
+    },
+    querySelectorAll: () => [],
+  };
+  const fakeImages = [];
+  class FakeImage {
+    set src(value) { this._src = value; fakeImages.push(this); }
+    get src() { return this._src; }
+  }
+  const ctx = vm.createContext({
+    URL, setTimeout, clearTimeout, setInterval, clearInterval,
+    innerWidth: 1280, innerHeight: 800,
+    requestAnimationFrame: cb => cb(),
+    cancelAnimationFrame() {},
+    Image: FakeImage,
+    history: { state: null, scrollRestoration: 'auto', pushState() {}, replaceState() {}, back() {} },
+    window: { addEventListener() {}, scrollY: 0 },
+    document: {
+      activeElement: null,
+      body: { style: { overflow: '' }, classList: { add() {}, remove() {} } },
+      querySelector: () => null, querySelectorAll: () => [],
+    },
+    matchMedia: () => ({ matches: false }),
+    Event: function(t) { this.type = t; },
+  });
+  for (const f of ['browse-session.js','immersive-background.js','work-gallery.js','series-immersive.js','immersive-audio.js','immersive.js']) {
+    vm.runInContext(fs.readFileSync(path.join(__dirname, '../web', f), 'utf8'), ctx);
+  }
+  const calls = [];
+  let savedCommentHook = null;
+  ctx.ArchiveV2.backgrounds = { createLoader: () => ({ load() {}, cancel() {} }) };
+  ctx.ArchiveV2.seriesImmersive = { createBackgrounds: () => ({ cancel() {}, current: () => ({}) }) };
+  ctx.ArchiveV2.gallery = { create: () => ({ mount() {}, reset() {}, closeViewer() {}, viewer: () => null }), collect: () => null };
+  ctx.ArchiveV2.audioPlayer = { setTarget() {}, close() {}, destroy() {} };
+  ctx.ArchiveV2.categoryDetail = {
+    categories: new Set(['book', 'manga', 'novel', 'shortdrama']),
+    mount(opts) {
+      calls.push({ type: 'mount', work: opts.work, cover: opts.cover });
+      savedCommentHook = opts.saveComment;
+      return {
+        id: opts.work.id,
+        capture: () => ({ sid: 'notes', off: 1 }),
+        update(uOpts) { calls.push({ type: 'update', ...uOpts }); return true; },
+        destroy() { calls.push({ type: 'destroy' }); },
+      };
+    },
+  };
+  const ctrl = ctx.ArchiveV2.immersive.create({
+    root: mockRoot,
+    getWork: id => id === 'b1' ? work : null,
+    getWorks: () => [work],
+    getLabels: () => ({ category: '出版书', status: '在读', recordStatus: s => s }),
+    getBackgroundSettings: () => ({ work_detail_layout: 'feature' }),
+    onAddExperience: async (id, entry) => {
+      savedCount++;
+      work.experiences.push({ id: `e${savedCount + 1}`, ...entry });
+      return true;
+    },
+    captureOrigin: () => ({ view: 'archive', scrollY: 0 }),
+    restoreOrigin: () => {},
+    mainRoots: () => [],
+  });
+  ctrl.open(['b1'], 'b1', 'fullscreen');
+  // 即使背景图加载器尚未触发，也立即挂载分类详情（cover 初始为 null）
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].type, 'mount');
+  assert.equal(mockRoot.dataset.workLayout, 'feature');
+
+  // 封面探针加载完成后应原地调用 update({ coverOnly: true })，而不是销毁重建
+  assert.equal(fakeImages.length, 1);
+  fakeImages[0].naturalWidth = 600;
+  fakeImages[0].naturalHeight = 900;
+  fakeImages[0].onload();
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].type, 'update');
+  assert.equal(calls[1].coverOnly, true);
+
+  // 保存评论与 ctrl.refresh() 均应走 update() 原地刷新，无 destroy
+  const ok = await savedCommentHook('b1', { date: '2026-12-04', status: 'active', content: '新笔记' });
+  assert.equal(ok, true);
+  assert.equal(calls[2].type, 'update');
+  assert.equal(calls[2].coverOnly, false);
+
+  ctrl.refresh();
+  assert.equal(calls[3].type, 'update');
+  assert.equal(calls.some(c => c.type === 'destroy'), false);
+  assert.equal(scroller.scrollTop, 42);
+  ctrl.close();
+  assert.equal(calls.at(-1).type, 'destroy');
+});
+
+test('all frontend stylesheets declare and live cleanly inside @layer cascade boundaries', () => {
+  const html = fs.readFileSync(path.join(__dirname, '../web/index.html'), 'utf8');
+  const links = [...html.matchAll(/href="\/static\/([^"?]+\.css)/g)].map(m => m[1]);
+  assert.equal(links.length >= 11, true);
+  const styleCss = fs.readFileSync(path.join(__dirname, '../web/style.css'), 'utf8');
+  assert.match(styleCss, /@layer\s+tokens\s*,\s*base\s*,\s*components\s*,\s*pages\s*,\s*immersive\s*,\s*themes\s*,\s*overrides\s*;/);
+
+  const validLayers = new Set(['tokens', 'base', 'components', 'pages', 'immersive', 'themes', 'overrides']);
+  for (const file of links) {
+    const css = fs.readFileSync(path.join(__dirname, '../web', file), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
+    let depth = 0, buf = '', layerBlocks = 0;
+    for (let i = 0; i < css.length; i++) {
+      const ch = css[i];
+      if (ch === '{') {
+        if (depth === 0) {
+          const header = buf.trim().replace(/^@layer\s+[a-z,\s]+;/gi, '').trim();
+          const match = header.match(/^@layer\s+([a-z-]+)$/i);
+          assert.ok(match && validLayers.has(match[1]), `${file} has unlayered top-level block: ${header}`);
+          layerBlocks++;
+        }
+        buf = '';
+        depth++;
+      } else if (ch === '}') {
+        depth--;
+        assert.equal(depth >= 0, true, `${file} has extra closing brace`);
+        buf = '';
+      } else {
+        buf += ch;
+      }
+    }
+    assert.equal(depth, 0, `${file} has unclosed brace`);
+    assert.equal(layerBlocks >= 1, true, `${file} must wrap styles in @layer`);
+    const trailing = buf.trim().replace(/^@layer\s+[a-z,\s]+;/gi, '').trim();
+    assert.equal(trailing, '', `${file} has unlayered trailing text: ${trailing}`);
+  }
+});

@@ -37,7 +37,7 @@ const EXTERNAL_SEARCH_PLATFORMS = {
 
 const S = {
   version: "", works: [], series: [], seriesKinds: {}, seriesRoles: {}, settings: {}, categories: [], sourceLabels: {},
-  filters: { cat: "all", status: "all", time: "all", sort: "recent", q: "", group: "flat" },
+  filters: { cat: "all", status: "all", time: "all", sort: "recent", q: "", group: "flat", searchScope: "title" },
   currentSeriesId: null,
   view: "home",
   seriesRating: 8,
@@ -49,6 +49,8 @@ let immersiveView = null;
 let musicSearch = "";
 let musicCategory = "all";
 let musicPlaylistOpen = false;
+let audioDockCollapsed = false;
+try { audioDockCollapsed = localStorage.getItem("grdag_audio_dock_collapsed") === "true"; } catch (_) {}
 const audioPlayer = ArchiveV2.audio.create({
   onChange: updateAudioPlayerUI,
   onNavigate: navigateAudioTrack,
@@ -237,6 +239,7 @@ async function api(path, opts = {}) {
      if (path === "/api/clear-data" || path === "/api/recover/new-start") { S.works = []; S.series = []; }
      await refreshSnapshot(true);
       refreshAudioCatalog();
+  syncAudioDock(audioPlayer.snapshot());
     }
     return out;
   };
@@ -279,13 +282,80 @@ function syncUndoState(path, method, res) {
 }
 
 let toastTimer = null;
-function toast(msg, isErr) {
+function toast(msg, isErr, opts = {}) {
   const t = el("#toast");
-  t.textContent = msg;
+  if (!t) return;
+  clearTimeout(toastTimer);
+  t.innerHTML = "";
+  const span = document.createElement("span");
+  span.textContent = msg;
+  t.appendChild(span);
+  const hasUndo = Boolean(opts && opts.undo && S.undoAvailable);
+  t.classList.toggle("has-undo", hasUndo);
+  if (hasUndo) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "toast-undo";
+    btn.textContent = "撤销";
+    btn.onclick = () => {
+      t.classList.remove("show", "has-undo");
+      doUndo();
+    };
+    t.appendChild(btn);
+  }
   t.classList.toggle("err", !!isErr);
   t.classList.add("show");
-  clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => t.classList.remove("show"), 2800);
+  toastTimer = setTimeout(() => t.classList.remove("show", "has-undo"), hasUndo ? 5000 : 2800);
+}
+
+let confirmResolver = null;
+function closeConfirmDialog(result = false) {
+  const modal = el("#confirmModal");
+  if (!modal || !modal.classList.contains("show")) return;
+  setModalState("#confirmModal", false);
+  restoreOverlayFocus();
+  const resolve = confirmResolver;
+  confirmResolver = null;
+  if (resolve) resolve(result);
+}
+
+function confirmDialog({ title = "确认操作", message = "", confirmText = "确认", cancelText = "取消", danger = false, requireInput = "" } = {}) {
+  const modal = el("#confirmModal");
+  if (!modal) return Promise.resolve(false);
+  if (confirmResolver) closeConfirmDialog(false);
+  rememberOverlayFocus();
+  el("#confirmTitle").textContent = title;
+  el("#confirmMessage").textContent = message;
+  const okBtn = el("#confirmOk");
+  const cancelBtn = el("#confirmCancel");
+  const closeBtn = el("#confirmClose");
+  const wrap = el("#confirmInputWrap");
+  const input = el("#confirmInput");
+  const label = el("#confirmInputLabel");
+  okBtn.textContent = confirmText;
+  cancelBtn.textContent = cancelText;
+  okBtn.className = danger ? "btn btn-danger" : "btn btn-primary";
+  if (requireInput) {
+    wrap.hidden = false;
+    label.textContent = `请输入「${requireInput}」以确认：`;
+    input.value = "";
+    okBtn.disabled = true;
+    input.oninput = () => { okBtn.disabled = input.value.trim() !== requireInput; };
+  } else {
+    wrap.hidden = true;
+    input.value = "";
+    input.oninput = null;
+    okBtn.disabled = false;
+  }
+  setModalState("#confirmModal", true);
+  return new Promise(resolve => {
+    confirmResolver = resolve;
+    okBtn.onclick = () => closeConfirmDialog(true);
+    cancelBtn.onclick = () => closeConfirmDialog(false);
+    closeBtn.onclick = () => closeConfirmDialog(false);
+    modal.onclick = ev => { if (ev.target === modal) closeConfirmDialog(false); };
+    setTimeout(() => { (requireInput ? input : okBtn)?.focus(); }, 30);
+  });
 }
 
 /* ------------------------------------------------------------ 初始化 */
@@ -298,6 +368,7 @@ async function boot() {
   S.seriesRoles = data.seriesRoles || {};
   S.settings = data.settings || {};
   refreshAudioCatalog();
+  syncAudioDock(audioPlayer.snapshot());
   S.version = data.version || "未标注";
   S.versionFile = data.versionFile || "";
   S.versionStale = Boolean(data.versionStale);
@@ -333,26 +404,75 @@ function filteredAudioCatalog() {
     (!query || [track.title, track.artist, track.workTitle].some(value => String(value || "").toLocaleLowerCase().includes(query))));
 }
 
+function syncAudioDock(state) {
+  const dock = el("#audioMiniDock");
+  if (!dock?.dataset) return;
+  const isPlaying = state.state === "playing";
+  const isBusyPlay = ["playing", "loading"].includes(state.state);
+  const hasTrack = Boolean(state.track);
+  const canStep = state.queueCount >= 2 && state.mode !== "immersive";
+  const modeLabel = ({ global: "全局", immersive: "沉浸", playlist: "歌单" })[state.mode] || "音乐";
+  dock.dataset.state = state.state || "empty";
+  dock.dataset.playing = String(isPlaying);
+  dock.dataset.hasTrack = String(hasTrack);
+  const showPill = hasTrack && !audioDockCollapsed;
+  dock.dataset.dockMode = showPill ? "pill" : "orb";
+  const titleEl = dock.querySelector("[data-dock-title]");
+  if (titleEl) titleEl.textContent = state.track?.title || "未选择歌曲";
+  const metaEl = dock.querySelector("[data-dock-meta]");
+  if (metaEl) {
+    if (state.error) metaEl.textContent = state.error;
+    else if (state.state === "blocked") metaEl.textContent = "点击播放以允许音乐";
+    else if (state.state === "loading") metaEl.textContent = "正在加载…";
+    else {
+      const owner = state.track?.artist || state.track?.workTitle || "";
+      metaEl.textContent = [modeLabel, owner].filter(Boolean).join(" · ") || "打开音乐列表";
+    }
+  }
+  const toggleBtn = dock.querySelector('[data-dock-action="toggle"]');
+  if (toggleBtn) {
+    toggleBtn.setAttribute("aria-label", isBusyPlay ? "暂停" : "播放");
+    toggleBtn.title = isBusyPlay ? "暂停音乐" : "播放音乐";
+    toggleBtn.disabled = state.mode === "immersive" && !state.target;
+  }
+  const prevBtn = dock.querySelector('[data-dock-action="previous"]');
+  if (prevBtn) prevBtn.disabled = !canStep;
+  const nextBtn = dock.querySelector('[data-dock-action="next"]');
+  if (nextBtn) nextBtn.disabled = !canStep;
+  const launch = el("#audioPlayerLaunch");
+  if (launch) {
+    launch.dataset.playing = String(isPlaying);
+    launch.title = hasTrack ? `${state.track.title || "背景音乐"} · 点击展开播放条` : "打开音乐播放器";
+    launch.setAttribute("aria-label", hasTrack ? `展开迷你音乐播放器：${state.track.title || "背景音乐"}` : "打开音乐播放器");
+  }
+}
+
+function setAudioDockCollapsed(collapsed) {
+  audioDockCollapsed = Boolean(collapsed);
+  try { localStorage.setItem("grdag_audio_dock_collapsed", String(audioDockCollapsed)); } catch (_) {}
+  syncAudioDock(audioPlayer.snapshot());
+}
+
 function updateAudioPlayerUI(state) {
   const bar = el("#audioPlayer");
-  if (!bar?.querySelector) return;
-  bar.dataset.playing = String(state.state === "playing");
-  bar.querySelector("[data-player-title]").textContent = state.track?.title || "未选择歌曲";
-  bar.querySelector("[data-player-artist]").textContent = state.track?.artist || state.track?.workTitle || "打开音乐列表";
-  bar.querySelector("[data-player-status]").textContent = state.error || (state.state === "blocked" ? "点击播放以允许音乐" : state.state === "loading" ? "正在加载" : "");
-  const toggle = bar.querySelector('[data-player-action="toggle"]');
-  toggle.textContent = ["playing", "loading"].includes(state.state) ? "暂停" : "播放";
-  toggle.setAttribute("aria-label", toggle.textContent);
-  toggle.disabled = state.mode === "immersive" && !state.target;
-  bar.querySelector('[data-player-action="previous"]').disabled = state.queueCount < 2 || state.mode === "immersive";
-  bar.querySelector('[data-player-action="next"]').disabled = state.queueCount < 2 || state.mode === "immersive";
-  bar.querySelector("[data-player-mode-label]").textContent = ({global:"全局", immersive:"沉浸", playlist:"歌单"})[state.mode] || "音乐";
-  bar.querySelector("[data-player-volume]").value = Math.round(state.volume * 100);
-  bar.querySelector("[data-player-volume-value]").textContent = `${Math.round(state.volume * 100)}%`;
+  if (bar?.querySelector) {
+    bar.dataset.playing = String(state.state === "playing");
+    bar.querySelector("[data-player-title]").textContent = state.track?.title || "未选择歌曲";
+    bar.querySelector("[data-player-artist]").textContent = state.track?.artist || state.track?.workTitle || "打开音乐列表";
+    bar.querySelector("[data-player-status]").textContent = state.error || (state.state === "blocked" ? "点击播放以允许音乐" : state.state === "loading" ? "正在加载" : "");
+    const toggle = bar.querySelector('[data-player-action="toggle"]');
+    toggle.textContent = ["playing", "loading"].includes(state.state) ? "暂停" : "播放";
+    toggle.setAttribute("aria-label", toggle.textContent);
+    toggle.disabled = state.mode === "immersive" && !state.target;
+    bar.querySelector('[data-player-action="previous"]').disabled = state.queueCount < 2 || state.mode === "immersive";
+    bar.querySelector('[data-player-action="next"]').disabled = state.queueCount < 2 || state.mode === "immersive";
+    bar.querySelector("[data-player-mode-label]").textContent = ({global:"全局", immersive:"沉浸", playlist:"歌单"})[state.mode] || "音乐";
+    bar.querySelector("[data-player-volume]").value = Math.round(state.volume * 100);
+    bar.querySelector("[data-player-volume-value]").textContent = `${Math.round(state.volume * 100)}%`;
+  }
   elAll("[data-audio-mode]").forEach(button => button.setAttribute("aria-pressed", String(button.dataset.audioMode === state.mode)));
   const shuffle = el("#musicShuffle"); if (shuffle) shuffle.checked = state.shuffle;
-  const launch = el("#audioPlayerLaunch");
-  if (launch) launch.dataset.playing = String(state.state === "playing");
+  syncAudioDock(state);
   if (musicPlaylistOpen) renderAudioPlaylist();
 }
 
@@ -428,9 +548,14 @@ function showCorrupt(data) {
   });
   el("#corruptRetry").onclick = () => location.reload();
   el("#corruptNewBtn").onclick = async () => {
-    if (!confirm("这会保留损坏文件（另存为 library.corrupt-时间.json），然后新建一份空档案。确定？")) return;
-    const word = prompt("请输入「新建空档案」四个字以确认：");
-    if (word !== "新建空档案") return toast("确认内容不匹配，已取消", true);
+    const ok = await confirmDialog({
+      title: "新建空档案",
+      message: "这会保留损坏文件（另存为 library.corrupt-时间.json），然后新建一份空档案。",
+      confirmText: "新建空档案",
+      danger: true,
+      requireInput: "新建空档案",
+    });
+    if (!ok) return;
     const r = await api("/api/recover/new-start", { method: "POST", body: { confirm: "新建空档案" } });
     if (!r.ok) return toast(r.error || "操作失败", true);
     toast(`已新建空档案，损坏文件保留为 ${r.corruptCopy}`);
@@ -462,7 +587,7 @@ async function restoreBackup(kind, name) {
   let msg = `备份内容：${st.works} 部作品 / ${st.series} 个系列\n当前档案：${cur.works} 部作品 / ${cur.series} 个系列`;
   if (p.warnings && p.warnings.length) msg += `\n\n注意：\n· ${p.warnings.join("\n· ")}`;
   msg += "\n\n恢复前会自动保存当前状态的安全快照。确定恢复这个备份？";
-  if (!confirm(msg)) return false;
+  if (!await confirmDialog({ title: "恢复备份", message: msg, confirmText: "确认恢复" })) return false;
   const r = await api("/api/backups/restore", { method: "POST", body: { kind, name, confirm: "恢复" } });
   if (!r.ok) { toast(r.error || "恢复失败", true); return false; }
   toast(`已恢复：${r.count} 部作品，安全快照 ${r.safety || "已保存"}`);
@@ -494,6 +619,8 @@ async function refreshSnapshot(afterMutation) {
   updateUndoBtn();
   if (S.dataState === "corrupt") { showCorrupt(b); return false; }
   renderTabs(); renderStatusChips(); renderWall(); renderStats(); renderHome();
+  const ctx = el("#topbarContext");
+  if (ctx) ctx.textContent = topbarContextText(S.view);
   ArchiveV2.collection?.sidebar();
   ArchiveV2.collection?.render(S.view);
   if (S.currentSeriesId) renderSeriesDrawer();
@@ -501,9 +628,10 @@ async function refreshSnapshot(afterMutation) {
   return true;
 }
 
+const CAT_LABEL_FALLBACK = { anime: "动漫", manga: "漫画", game: "游戏", novel: "网文", book: "出版书", movie: "影视剧", shortdrama: "短剧" };
 function catLabel(key) {
   const c = S.categories.find(x => x.key === key);
-  return c ? c.label : key;
+  return c ? c.label : (CAT_LABEL_FALLBACK[key] || key);
 }
 function statusLabel(work) {
   const cat = S.categories.find(c => c.key === work.category);
@@ -561,11 +689,14 @@ function visibleWorks() {
     if (f.status !== "all" && w.status !== f.status) return false;
     if (cutoff && (w.createdAt || "").slice(0, 10) < cutoff) return false;
     if (q) {
-      const hay = [w.title, w.originalTitle, (w.aliases || []).join(" "), (w.tags || []).join(" "), w.summary,
-        (w.creators || []).map(c => c.role + c.name).join(" "),
-        (w.infobox || []).map(i => i.key + i.value).join(" "),
-        (w.userFields || []).map(i => i.key + i.value).join(" "),
-        (w.experiences || []).map(e => e.content).join(" ")].join(" ").toLowerCase();
+      const titleHay = [w.title, w.originalTitle, (w.aliases || []).join(" ")].join(" ").toLowerCase();
+      const hay = f.searchScope === "full"
+        ? [titleHay, (w.tags || []).join(" "), w.summary,
+          (w.creators || []).map(c => c.role + c.name).join(" "),
+          (w.infobox || []).map(i => i.key + i.value).join(" "),
+          (w.userFields || []).map(i => i.key + i.value).join(" "),
+          (w.experiences || []).map(e => e.content).join(" ")].join(" ").toLowerCase()
+        : titleHay;
       if (!hay.includes(q)) return false;
     }
     return true;
@@ -673,7 +804,7 @@ function ensureImmersive() {
         if (!experienceId) return;
         const result = await api(`/api/works/${id}/experience/${experienceId}`, { method: "DELETE" });
         if (!result.ok) return toast(result.error || "经历删除失败", true);
-        toast("经历已删除");
+        toast("经历已删除", false, { undo: true });
       },
       onAddUserField: async (id, key, value) => {
         const work = findWork(id), name = key.trim(), text = value.trim();
@@ -684,17 +815,24 @@ function ensureImmersive() {
       },
       onDeleteWork: async id => {
         const work = findWork(id);
-        if (!work || !confirm(`确定删除《${work.title}》？该作品的评分与经历记录会一起删除。`)) return;
+        if (!work) return;
+        const ok = await confirmDialog({
+          title: "删除作品",
+          message: `确定删除《${work.title}》？该作品的评分与经历记录会一起删除。`,
+          confirmText: "删除作品",
+          danger: true,
+        });
+        if (!ok) return;
         const result = await api(`/api/works/${id}`, { method: "DELETE" });
         if (!result.ok) return toast(result.error || "删除失败", true);
-        toast("作品已删除");
+        toast("作品已删除", false, { undo: true });
       },
       onOpenSeries: id => immersiveView?.enterRelatedSeries(id),
       notify: toast,
       getLabels: work => ({ category: catLabel(work.category), status: statusLabel(work), series: seriesNameOf(work),
         statusOptions: (S.categories.find(category => category.key === work.category) || {}).statuses || GENERIC_STATUS,
         recordStatus: status => ((S.categories.find(category => category.key === work.category) || {}).statuses || GENERIC_STATUS)[status] || status }),
-      mainRoots: () => [el("#topbar"), el("#appSidebar"), el("#sidebarScrim"), el(".skip-link"), el("#homeView"), el("#archiveView"), el("#seriesView"), el("#seriesManager")].filter(Boolean),
+      mainRoots: () => [el("#topbar"), el("#appSidebar"), el("#sidebarScrim"), el(".skip-link"), el("#homeView"), el("#archiveView"), el("#seriesView")].filter(Boolean),
       captureOrigin: workId => {
         const active = document.activeElement;
         if (S.view === "series") {
@@ -752,6 +890,17 @@ function renderHome() {
   ArchiveV2.collection?.home();
 }
 
+function topbarContextText(view) {
+  const titles = ArchiveV2.collection?.headings || { home: "正在进行", archive: "作品库" };
+  if (view === "home") {
+    const n = activeHomeWorks().length;
+    return n ? `正在进行 · ${n} 部在看` : "正在进行";
+  }
+  if (view === "archive") return `作品库 · 共 ${S.works.length} 部`;
+  if (view === "series") return `系列宇宙 · ${S.series.length} 个系列`;
+  return titles[view] || "正在进行";
+}
+
 function setAppView(view, scroll = true) {
   const titles = ArchiveV2.collection?.headings || {home:"正在进行",archive:"作品库"};
   S.view = Object.hasOwn(titles, view) ? view : "home";
@@ -762,7 +911,10 @@ function setAppView(view, scroll = true) {
     if (section) section.hidden = S.view !== key;
   }
   document.documentElement.dataset.homeSnap = "false";
-  el("#topbarContext").textContent = titles[S.view];
+  const ctx = el("#topbarContext");
+  if (ctx) ctx.textContent = topbarContextText(S.view);
+  const drop = el("#searchDropdown");
+  if (drop) drop.hidden = true;
   elAll("[data-app-nav]").forEach(button => {
     const current = button.dataset.appNav === S.view;
     if (current) button.setAttribute("aria-current", "page");
@@ -931,9 +1083,26 @@ function focusAfterRender(sel) {
 
 function findWork(id) { return S.works.find(w => w.id === id); }
 
+const seriesUi = {
+  sid: null,
+  tab: "members",
+  pickerQ: "",
+  pickerCat: "all",
+  pickerRole: "main",
+  pickerSelected: new Set(),
+};
+
 function openSeries(sid, keepFocus = false) {
   const s = seriesById(sid);
   if (!s) return;
+  if (seriesUi.sid !== sid) {
+    seriesUi.sid = sid;
+    seriesUi.tab = "members";
+    seriesUi.pickerQ = "";
+    seriesUi.pickerCat = "all";
+    seriesUi.pickerRole = "main";
+    seriesUi.pickerSelected = new Set();
+  }
   const wasOpen = el("#seriesManager").classList.contains("show");
   if (!wasOpen && !keepFocus) rememberOverlayFocus();
   S.currentSeriesId = sid;
@@ -974,6 +1143,14 @@ function sparkline(history) {
 function renderSeriesDrawer() {
   const s = seriesById(S.currentSeriesId);
   if (!s) return;
+  if (seriesUi.sid !== s.id) {
+    seriesUi.sid = s.id;
+    seriesUi.tab = "members";
+    seriesUi.pickerQ = "";
+    seriesUi.pickerCat = "all";
+    seriesUi.pickerRole = "main";
+    seriesUi.pickerSelected = new Set();
+  }
   const hist = s.ratingHistory || [];
   const exps = (s.experiences || []).slice().sort((a, b) =>
     (b.date || "").localeCompare(a.date || "") || (b.createdAt || "").localeCompare(a.createdAt || ""));
@@ -996,112 +1173,151 @@ function renderSeriesDrawer() {
     <button class="icon-btn series-manager-close" id="seriesManagerClose" title="关闭" aria-label="关闭系列管理">${ICONS.close}</button>`;
 
   const body = el("#seriesManagerBody");
-  const html = [];
   const pct = s.memberCount ? Math.round((s.completedCount / s.memberCount) * 100) : 0;
-
-  /* 概览 */
-  html.push(`<section class="section">
-    <div class="section-head"><h3>系列概览</h3><div class="line"></div></div>
-    <div class="prog"><div class="prog-bar" style="width:${pct}%"></div><span>已完成 ${esc(s.progress)}</span></div>
-    <div class="field-grid" style="margin-top:12px">
-      ${kvHTML("成员", String(s.memberCount))}
-      ${kvHTML("已完成", String(s.completedCount))}
-      ${kvHTML("进行中", String(s.activeCount))}
-      ${kvHTML("系列均分", s.avgRating != null ? `${fmtScore(s.avgRating)}（${s.ratedCount}/${s.memberCount}）` : "成员都没评分")}
-      ${s.yearRange ? kvHTML("年代", s.yearRange) : ""}
-      ${s.catMix.length ? kvHTML("分类分布", s.catMix.map(c => `${c.label} ${c.count}`).join(" · "), true) : ""}
-    </div>
-    ${s.summary ? `<div class="series-summary">${esc(s.summary)}</div>` : `<div class="muted-note" style="margin-top:10px">还没有系列简介。只写“这个系列是什么”，单部剧情留到各作品里。</div>`}
-  </section>`);
-
-  /* 系列评分 */
-  html.push(`<section class="section">
-    <div class="section-head"><h3>系列评分</h3><div class="line"></div><span class="hint">独立于成员评分</span></div>
-    <div class="rating-top">
-      <div class="rating-big ${s.rating == null ? "none" : ""}">${s.rating == null ? "未评分" : fmtScore(s.rating)}</div>
-      <div class="rating-meta">${hist.length ? `共修改 ${hist.length} 次` : "还没有系列评分"}<br>10 分制，0.5 步进</div>
-    </div>
-    <div class="rating-controls">
-      <input type="range" id="sRatingRange" min="0" max="10" step="0.5" value="${S.seriesRating}">
-      <div class="score-num" id="sRatingNum">${fmtScore(S.seriesRating)}</div>
-    </div>
-    <div class="rating-controls">
-      <input class="reason" id="sRatingReason" placeholder="本次修改原因（可选）">
-      <button class="btn btn-primary btn-sm" id="sRatingSave">记录评分</button>
-    </div>
-    ${sparkline(hist)}
-    ${hist.length ? `<div class="history">${hist.slice().reverse().map(h => `
-      <div class="history-row">
-        <div class="t">${esc((h.at || "").replace("T", " ").slice(0, 16))}</div>
-        <div class="delta">${h.prev == null ? "初评" : `<span class="${h.score >= h.prev ? "up" : "down"}">${fmtScore(h.prev)} → </span>`}<b>${fmtScore(h.score)}</b></div>
-        <div class="r" title="${esc(h.reason || "")}">${esc(h.reason || "")}</div>
-      </div>`).join("")}</div>` : ""}
-  </section>`);
-
-  /* 成员 */
   const pickList = S.works.filter(w => !(w.seriesLinks || []).some(l => l.id === s.id));
-  html.push(`<section class="section">
-    <div class="section-head"><h3>成员</h3><div class="line"></div><span class="hint">手动划分，可跨分类</span></div>
-    ${s.members.length ? `<div class="member-list">${s.members.map(m => `
-      <div class="member-row" data-wid="${m.id}" tabindex="0" role="button" aria-label="查看成员《${esc(m.title)}》">
-        <div class="mr-cover${m.coverUrl ? " has-cover" : ""}">
-          <div class="cover-fallback"><span>${esc(catLabel(m.category))}</span></div>
-          ${m.coverUrl ? `<img src="${esc(m.coverUrl)}" alt="">` : ""}
-        </div>
-        <div class="mr-main">
-          <div class="mr-title">${esc(m.title)}</div>
-          <div class="mr-meta">${esc([catLabel(m.category), m.year, S.seriesRoles[m.role] || m.role].filter(Boolean).join(" · "))}</div>
-        </div>
-        <span class="pill" data-status="${m.status}">${esc(m.statusLabel)}</span>
-        <span class="mr-score ${m.rating == null ? "none" : ""}">${m.rating == null ? "—" : fmtScore(m.rating)}</span>
-        <button class="btn btn-xs" data-msdel="${m.id}">移出</button>
-      </div>`).join("")}</div>` : `<div class="muted-note">还没有成员。从下面选一部已有作品加进来。</div>`}
-    <div class="search-row" style="margin-top:10px">
-      <select id="memberPick">${pickList.map(w => `<option value="${w.id}">${esc(w.title)} · ${esc(catLabel(w.category))}</option>`).join("") || `<option value="">（可选作品为空）</option>`}</select>
-      <select id="memberRole" class="mini">${Object.entries(S.seriesRoles).map(([k, v]) => `<option value="${k}" ${k === "main" ? "selected" : ""}>${esc(v)}</option>`).join("")}</select>
-      <button class="btn btn-sm" id="memberAdd">添加成员</button>
-    </div>
-  </section>`);
+  const pickIds = new Set(pickList.map(w => w.id));
+  for (const id of [...seriesUi.pickerSelected]) {
+    if (!pickIds.has(id)) seriesUi.pickerSelected.delete(id);
+  }
+  const activeTab = ["members", "rating", "info"].includes(seriesUi.tab) ? seriesUi.tab : "members";
 
-  /* 系列经历 */
-  html.push(`<section class="section">
-    <div class="section-head"><h3>系列经历</h3><div class="line"></div><span class="hint">跨作品的整体记录</span></div>
-    <div class="exp-form">
-      <input type="date" id="sExpDate" value="${new Date().toISOString().slice(0, 10)}">
-      <select id="sExpStatus"><option value="">（不设状态）</option>${Object.entries(GENERIC_STATUS).filter(([k]) => k !== "not_started").map(([k, v]) => `<option value="${k}">${esc(v)}</option>`).join("")}</select>
-      <textarea id="sExpText" placeholder="如：开始补这个系列 / 先把正传打完（可空）"></textarea>
-      <button class="btn btn-sm" id="sExpAdd">添加</button>
+  const html = [];
+  /* 顶部紧凑概览条 */
+  html.push(`<div class="series-overview-strip">
+    <div class="prog"><div class="prog-bar" style="width:${pct}%"></div><span>已完成 ${esc(s.progress)}</span></div>
+    <div class="series-stat-pills">
+      <span>成员 <b>${s.memberCount}</b></span>
+      <span>已完成 <b>${s.completedCount}</b></span>
+      <span>进行中 <b>${s.activeCount}</b></span>
+      <span>成员均分 <b>${s.avgRating != null ? `${fmtScore(s.avgRating)}（${s.ratedCount}/${s.memberCount}）` : "暂无"}</b></span>
+      <span>系列评分 <b>${s.rating != null ? fmtScore(s.rating) : "未评"}</b></span>
+      ${s.yearRange ? `<span>年代 <b>${esc(s.yearRange)}</b></span>` : ""}
+      ${s.catMix.length ? `<span>分布 <b>${esc(s.catMix.map(c => `${c.label} ${c.count}`).join(" · "))}</b></span>` : ""}
     </div>
-    ${exps.length ? `<div class="timeline">${exps.map(e => `
-      <div class="tl-item" ${e.status ? `data-status="${e.status}"` : ""}>
-        <div class="tl-head">
-          <span class="d">${esc(e.date || "")}</span>
-          ${e.status ? `<span class="pill" data-status="${e.status}">${esc(genericLabel(e.status))}</span>` : ""}
-          <button class="tl-del" data-sdel="${e.id}">删除</button>
-        </div>
-        ${e.content ? `<div class="tl-body">${esc(e.content)}</div>` : ""}
-      </div>`).join("")}</div>` : `<div class="muted-note">还没有系列级经历。</div>`}
-  </section>`);
+    ${s.summary ? `<div class="series-overview-summary" title="${esc(s.summary)}">${esc(s.summary)}</div>` : ""}
+  </div>`);
 
-  /* 系列信息 */
-  html.push(`<section class="section">
-    <div class="section-head"><h3>系列信息</h3><div class="line"></div></div>
-    <div class="form-grid">
-      <div class="form-item"><label>名称</label><input id="sName" value="${esc(s.name)}"></div>
-      <div class="form-item"><label>原名</label><input id="sOrig" value="${esc(s.originalTitle || "")}"></div>
-      <div class="form-item"><label>系列类型</label><select id="sKind">${Object.entries(S.seriesKinds).map(([k, v]) => `<option value="${k}" ${s.kind === k ? "selected" : ""}>${esc(v)}</option>`).join("")}</select></div>
-      <div class="form-item"><label>标签（逗号分隔）</label><input id="sTags" value="${esc((s.tags || []).join("，"))}"></div>
-      <div class="form-item full"><label>代表图 URL（可留空，自动用成员封面）</label><input id="sCover" value="" placeholder="粘贴主视觉 / Logo 图片 URL"></div>
-      ${ArchiveV2.backgroundEditor.form(s, 'sBackgrounds', '系列沉浸背景图片')}
-      ${ArchiveV2.bgmEditor.form(s, 'seriesBgm')}
-      <div class="form-item full"><label>系列简介</label><textarea id="sSummary" style="min-height:90px">${esc(s.summary || "")}</textarea></div>
-      <div class="form-item full"><label>备注</label><input id="sNote" value="${esc(s.note || "")}"></div>
-    </div>
-    <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:12px">
-      <button class="btn btn-primary btn-sm" id="sSave">保存系列信息</button>
-      <button class="btn btn-danger btn-sm" id="sDelete">删除系列</button>
-    </div>
-  </section>`);
+  /* 3 标签页切换 */
+  html.push(`<div class="seg series-tabs" role="tablist" aria-label="系列管理分区">
+    <button type="button" role="tab" class="${activeTab === "members" ? "on" : ""}" aria-selected="${activeTab === "members"}" data-series-tab="members">成员管理 (${s.memberCount})</button>
+    <button type="button" role="tab" class="${activeTab === "rating" ? "on" : ""}" aria-selected="${activeTab === "rating"}" data-series-tab="rating">评分与历程</button>
+    <button type="button" role="tab" class="${activeTab === "info" ? "on" : ""}" aria-selected="${activeTab === "info"}" data-series-tab="info">系列资料与视听</button>
+  </div>`);
+
+  /* 面板一：成员管理 */
+  html.push(`<div class="series-panel" data-series-panel="members" ${activeTab !== "members" ? "hidden" : ""}>
+    <section class="section">
+      <div class="section-head"><h3>系列成员</h3><div class="line"></div><span class="hint">可直接改角色、调顺序、点击看作品</span></div>
+      ${s.members.length ? `<div class="member-list">${s.members.map((m, idx) => `
+        <div class="member-row" data-wid="${m.id}" tabindex="0" role="button" aria-label="查看成员《${esc(m.title)}》">
+          <span class="member-order">${String(idx + 1).padStart(2, "0")}</span>
+          <div class="mr-cover${m.coverUrl ? " has-cover" : ""}">
+            <div class="cover-fallback"><span>${esc(catLabel(m.category))}</span></div>
+            ${m.coverUrl ? `<img src="${esc(m.coverUrl)}" alt="">` : ""}
+          </div>
+          <div class="mr-main">
+            <div class="mr-title">${esc(m.title)}</div>
+            <div class="mr-meta">${esc([catLabel(m.category), m.year].filter(Boolean).join(" · "))}</div>
+          </div>
+          <select class="member-role-select mini" data-msrole="${m.id}" aria-label="修改 ${esc(m.title)} 在系列中的定位">
+            ${Object.entries(S.seriesRoles).map(([k, v]) => `<option value="${k}" ${m.role === k ? "selected" : ""}>${esc(v)}</option>`).join("")}
+          </select>
+          <span class="pill" data-status="${m.status}">${esc(m.statusLabel)}</span>
+          <span class="mr-score ${m.rating == null ? "none" : ""}">${m.rating == null ? "—" : fmtScore(m.rating)}</span>
+          <div class="member-actions">
+            <button type="button" class="btn btn-xs" data-msmove="-1" data-wid="${m.id}" title="上移" aria-label="上移 ${esc(m.title)}" ${idx === 0 ? "disabled" : ""}>↑</button>
+            <button type="button" class="btn btn-xs" data-msmove="1" data-wid="${m.id}" title="下移" aria-label="下移 ${esc(m.title)}" ${idx === s.members.length - 1 ? "disabled" : ""}>↓</button>
+            <button type="button" class="btn btn-xs" data-msdel="${m.id}">移出</button>
+          </div>
+        </div>`).join("")}</div>` : `<div class="muted-note">还没有成员。用下方搜索勾选框把已有作品批量加进来。</div>`}
+    </section>
+
+    <section class="section member-picker">
+      <div class="section-head"><h3>批量添加成员</h3><div class="line"></div><span class="hint" id="memberPickCount">可选 ${pickList.length} 部</span></div>
+      <div class="member-picker-filters">
+        <input id="memberPickerSearch" value="${esc(seriesUi.pickerQ)}" placeholder="按标题 / 原名 / 标签筛选不在本系列的作品…" autocomplete="off">
+        <select id="memberPickerCat" class="mini" aria-label="按分类筛选可选作品">
+          <option value="all" ${seriesUi.pickerCat === "all" ? "selected" : ""}>全部分类</option>
+          ${CAT_ORDER.map(k => `<option value="${k}" ${seriesUi.pickerCat === k ? "selected" : ""}>${esc(catLabel(k))}</option>`).join("")}
+        </select>
+      </div>
+      <div class="member-picker-list" id="memberPickerList"></div>
+      <div class="member-picker-actions">
+        <button type="button" class="btn btn-xs" id="memberSelectAll">全选当前筛选</button>
+        <button type="button" class="btn btn-xs" id="memberClearSel">清空选择</button>
+        <div class="member-picker-spacer"></div>
+        <select id="memberRole" class="mini" aria-label="加入后的角色定位">${Object.entries(S.seriesRoles).map(([k, v]) => `<option value="${k}" ${k === seriesUi.pickerRole ? "selected" : ""}>${esc(v)}</option>`).join("")}</select>
+        <button type="button" class="btn btn-primary btn-sm" id="memberAdd" disabled>批量加入 (0)</button>
+      </div>
+    </section>
+  </div>`);
+
+  /* 面板二：评分与历程 */
+  html.push(`<div class="series-panel" data-series-panel="rating" ${activeTab !== "rating" ? "hidden" : ""}>
+    <section class="section">
+      <div class="section-head"><h3>系列评分</h3><div class="line"></div><span class="hint">独立于成员评分</span></div>
+      <div class="rating-top">
+        <div class="rating-big ${s.rating == null ? "none" : ""}">${s.rating == null ? "未评分" : fmtScore(s.rating)}</div>
+        <div class="rating-meta">${hist.length ? `共修改 ${hist.length} 次` : "还没有系列评分"}<br>10 分制，0.5 步进</div>
+      </div>
+      <div class="rating-controls">
+        <input type="range" id="sRatingRange" min="0" max="10" step="0.5" value="${S.seriesRating}">
+        <div class="score-num" id="sRatingNum">${fmtScore(S.seriesRating)}</div>
+      </div>
+      <div class="rating-controls">
+        <input class="reason" id="sRatingReason" placeholder="本次修改原因（可选）">
+        <button class="btn btn-primary btn-sm" id="sRatingSave">记录评分</button>
+      </div>
+      ${sparkline(hist)}
+      ${hist.length ? `<div class="history">${hist.slice().reverse().map(h => `
+        <div class="history-row">
+          <div class="t">${esc((h.at || "").replace("T", " ").slice(0, 16))}</div>
+          <div class="delta">${h.prev == null ? "初评" : `<span class="${h.score >= h.prev ? "up" : "down"}">${fmtScore(h.prev)} → </span>`}<b>${fmtScore(h.score)}</b></div>
+          <div class="r" title="${esc(h.reason || "")}">${esc(h.reason || "")}</div>
+        </div>`).join("")}</div>` : ""}
+    </section>
+
+    <section class="section">
+      <div class="section-head"><h3>系列经历</h3><div class="line"></div><span class="hint">跨作品的整体记录</span></div>
+      <div class="exp-form">
+        <input type="date" id="sExpDate" value="${new Date().toISOString().slice(0, 10)}">
+        <select id="sExpStatus"><option value="">（不设状态）</option>${Object.entries(GENERIC_STATUS).filter(([k]) => k !== "not_started").map(([k, v]) => `<option value="${k}">${esc(v)}</option>`).join("")}</select>
+        <textarea id="sExpText" placeholder="如：开始补这个系列 / 先把正传打完（可空）"></textarea>
+        <button class="btn btn-sm" id="sExpAdd">添加</button>
+      </div>
+      ${exps.length ? `<div class="timeline">${exps.map(e => `
+        <div class="tl-item" ${e.status ? `data-status="${e.status}"` : ""}>
+          <div class="tl-head">
+            <span class="d">${esc(e.date || "")}</span>
+            ${e.status ? `<span class="pill" data-status="${e.status}">${esc(genericLabel(e.status))}</span>` : ""}
+            <button class="tl-del" data-sdel="${e.id}">删除</button>
+          </div>
+          ${e.content ? `<div class="tl-body">${esc(e.content)}</div>` : ""}
+        </div>`).join("")}</div>` : `<div class="muted-note">还没有系列级经历。</div>`}
+    </section>
+  </div>`);
+
+  /* 面板三：系列资料与视听 */
+  html.push(`<div class="series-panel" data-series-panel="info" ${activeTab !== "info" ? "hidden" : ""}>
+    <section class="section">
+      <div class="section-head"><h3>系列信息与视听</h3><div class="line"></div></div>
+      <div class="form-grid">
+        <div class="form-item"><label>名称</label><input id="sName" value="${esc(s.name)}"></div>
+        <div class="form-item"><label>原名</label><input id="sOrig" value="${esc(s.originalTitle || "")}"></div>
+        <div class="form-item"><label>系列类型</label><select id="sKind">${Object.entries(S.seriesKinds).map(([k, v]) => `<option value="${k}" ${s.kind === k ? "selected" : ""}>${esc(v)}</option>`).join("")}</select></div>
+        <div class="form-item"><label>标签（逗号分隔）</label><input id="sTags" value="${esc((s.tags || []).join("，"))}"></div>
+        <div class="form-item full"><label>代表图 URL（可留空，自动用成员封面）</label><input id="sCover" value="" placeholder="粘贴主视觉 / Logo 图片 URL"></div>
+        ${ArchiveV2.backgroundEditor.form(s, 'sBackgrounds', '系列沉浸背景图片')}
+        ${ArchiveV2.bgmEditor.form(s, 'seriesBgm')}
+        <div class="form-item full"><label>系列简介</label><textarea id="sSummary" style="min-height:90px">${esc(s.summary || "")}</textarea></div>
+        <div class="form-item full"><label>备注</label><input id="sNote" value="${esc(s.note || "")}"></div>
+      </div>
+      <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:12px">
+        <button class="btn btn-primary btn-sm" id="sSave">保存系列信息</button>
+        <button class="btn btn-danger btn-sm" id="sDelete">删除系列</button>
+      </div>
+    </section>
+  </div>`);
 
   ArchiveV2.bgmEditor.stop(body);
   body.innerHTML = html.join("");
@@ -1110,6 +1326,116 @@ function renderSeriesDrawer() {
 
   el("#seriesManagerClose").onclick = closeDrawer;
   el("#seriesEnterExhibit").onclick = () => openSeriesImmersive(s.id);
+
+  elAll("[data-series-tab]", body).forEach(btn => btn.onclick = () => {
+    const next = btn.dataset.seriesTab;
+    seriesUi.tab = next;
+    elAll("[data-series-tab]", body).forEach(tabBtn => {
+      const on = tabBtn.dataset.seriesTab === next;
+      tabBtn.classList.toggle("on", on);
+      tabBtn.setAttribute("aria-selected", String(on));
+    });
+    elAll("[data-series-panel]", body).forEach(panel => {
+      panel.hidden = panel.dataset.seriesPanel !== next;
+    });
+  });
+
+  const filteredPickList = () => {
+    const q = (seriesUi.pickerQ || "").trim().toLowerCase();
+    return pickList.filter(w => {
+      if (seriesUi.pickerCat !== "all" && w.category !== seriesUi.pickerCat) return false;
+      if (!q) return true;
+      const hay = [w.title, w.originalTitle, ...(w.aliases || []), ...(w.tags || [])].join(" ").toLowerCase();
+      return hay.includes(q);
+    });
+  };
+  const syncPickerSummary = (matched) => {
+    const validSelected = [...seriesUi.pickerSelected].filter(id => pickIds.has(id));
+    const countEl = el("#memberPickCount", body);
+    if (countEl) countEl.textContent = matched.length === pickList.length
+      ? `可选 ${pickList.length} 部 · 已选 ${validSelected.length}`
+      : `匹配 ${matched.length} / ${pickList.length} 部 · 已选 ${validSelected.length}`;
+    const addBtn = el("#memberAdd", body);
+    if (addBtn) {
+      addBtn.disabled = !validSelected.length;
+      addBtn.textContent = `批量加入 (${validSelected.length})`;
+    }
+    const selAllBtn = el("#memberSelectAll", body);
+    if (selAllBtn) selAllBtn.disabled = !matched.length;
+    const clearBtn = el("#memberClearSel", body);
+    if (clearBtn) clearBtn.disabled = !validSelected.length;
+  };
+  const renderMemberPicker = () => {
+    const listBox = el("#memberPickerList", body);
+    const matched = filteredPickList();
+    syncPickerSummary(matched);
+    if (!listBox) return;
+    if (!pickList.length) {
+      listBox.innerHTML = `<div class="muted-note" style="padding:8px">库中全部作品都已加入本系列。</div>`;
+      return;
+    }
+    if (!matched.length) {
+      listBox.innerHTML = `<div class="muted-note" style="padding:8px">没有符合当前筛选条件的可选作品。</div>`;
+      return;
+    }
+    const visibleSlice = matched.slice(0, 80);
+    listBox.innerHTML = visibleSlice.map(w => {
+      const checked = seriesUi.pickerSelected.has(w.id);
+      const otherCount = (w.seriesLinks || []).length;
+      const meta = [catLabel(w.category), w.year, statusLabel(w), otherCount ? `已属 ${otherCount} 个其他系列` : ""].filter(Boolean).join(" · ");
+      return `<label class="member-pick-item${checked ? " is-selected" : ""}">
+        <input type="checkbox" data-pick-id="${esc(w.id)}" ${checked ? "checked" : ""}>
+        <span class="member-pick-thumb">${w.coverUrl ? `<img src="${esc(w.coverUrl)}" alt="">` : esc(catLabel(w.category))}</span>
+        <span class="member-pick-copy"><b>${esc(w.title)}</b><small>${esc(meta)}</small></span>
+      </label>`;
+    }).join("") + (matched.length > visibleSlice.length
+      ? `<div class="muted-note" style="padding:6px 8px">当前显示前 ${visibleSlice.length} 部，输入关键词可进一步筛选（共匹配 ${matched.length} 部）。</div>`
+      : "");
+    elAll("[data-pick-id]", listBox).forEach(cb => cb.onchange = () => {
+      const id = cb.dataset.pickId;
+      if (cb.checked) seriesUi.pickerSelected.add(id);
+      else seriesUi.pickerSelected.delete(id);
+      cb.closest(".member-pick-item")?.classList.toggle("is-selected", cb.checked);
+      syncPickerSummary(filteredPickList());
+    });
+  };
+  renderMemberPicker();
+
+  const pickSearchInput = el("#memberPickerSearch", body);
+  if (pickSearchInput) pickSearchInput.oninput = () => {
+    seriesUi.pickerQ = pickSearchInput.value;
+    renderMemberPicker();
+  };
+  const pickCatSelect = el("#memberPickerCat", body);
+  if (pickCatSelect) pickCatSelect.onchange = () => {
+    seriesUi.pickerCat = pickCatSelect.value;
+    renderMemberPicker();
+  };
+  const pickRoleSelect = el("#memberRole", body);
+  if (pickRoleSelect) pickRoleSelect.onchange = () => {
+    seriesUi.pickerRole = pickRoleSelect.value;
+  };
+  el("#memberSelectAll", body).onclick = () => {
+    for (const w of filteredPickList()) seriesUi.pickerSelected.add(w.id);
+    renderMemberPicker();
+  };
+  el("#memberClearSel", body).onclick = () => {
+    seriesUi.pickerSelected.clear();
+    renderMemberPicker();
+  };
+  el("#memberAdd", body).onclick = async () => {
+    const workIds = [...seriesUi.pickerSelected].filter(id => pickIds.has(id));
+    if (!workIds.length) return toast("请先勾选要加入的作品", true);
+    const btn = el("#memberAdd", body);
+    btn.disabled = true; btn.textContent = "加入中…";
+    const r = await api(`/api/series/${s.id}/members`, { method: "POST", body: { workIds, role: seriesUi.pickerRole } });
+    if (!r.ok) { btn.disabled = false; renderMemberPicker(); return toast(r.error || "添加失败", true); }
+    seriesUi.pickerSelected.clear();
+    if (r.series) replaceSeries(r.series);
+    renderSeriesDrawer();
+    toast(`已加入 ${workIds.length} 部作品`);
+  };
+
   const rng = el("#sRatingRange");
   rng.oninput = () => { S.seriesRating = parseFloat(rng.value); el("#sRatingNum").textContent = fmtScore(S.seriesRating); };
   el("#sRatingSave").onclick = async () => {
@@ -1120,26 +1446,51 @@ function renderSeriesDrawer() {
   };
   elAll(".member-row", body).forEach(row => {
     row.onclick = (ev) => {
-      if (ev.target.closest("[data-msdel]")) return;
+      if (ev.target.closest("button, select, input, label, option")) return;
       openCurrentWork(row.dataset.wid);
     };
     row.onkeydown = (ev) => {
+      if (ev.target.closest("button, select, input")) return;
       if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); openCurrentWork(row.dataset.wid); }
     };
+  });
+  elAll("[data-msrole]", body).forEach(sel => {
+    sel.onclick = (ev) => ev.stopPropagation();
+    sel.onchange = async (ev) => {
+      ev.stopPropagation();
+      const wid = sel.dataset.msrole;
+      const role = sel.value;
+      sel.disabled = true;
+      const r = await api(`/api/series/${s.id}/members/${wid}`, { method: "PATCH", body: { role } });
+      sel.disabled = false;
+      if (!r.ok) return toast(r.error || "角色修改失败", true);
+      if (r.series) replaceSeries(r.series);
+      renderSeriesDrawer();
+      toast("成员角色已更新");
+    };
+  });
+  elAll("[data-msmove]", body).forEach(btn => btn.onclick = async (ev) => {
+    ev.stopPropagation();
+    const wid = btn.dataset.wid;
+    const delta = Number(btn.dataset.msmove);
+    const order = s.members.map(m => m.id);
+    const idx = order.indexOf(wid);
+    const target = idx + delta;
+    if (idx < 0 || target < 0 || target >= order.length) return;
+    [order[idx], order[target]] = [order[target], order[idx]];
+    btn.disabled = true;
+    const r = await api(`/api/series/${s.id}`, { method: "PATCH", body: { memberOrder: order } });
+    if (!r.ok) { btn.disabled = false; return toast(r.error || "调整顺序失败", true); }
+    if (r.series) replaceSeries(r.series);
+    renderSeriesDrawer();
+    toast("成员顺序已更新");
   });
   elAll("[data-msdel]", body).forEach(b => b.onclick = async (ev) => {
     ev.stopPropagation();
     const r = await api(`/api/series/${s.id}/members/${b.dataset.msdel}`, { method: "DELETE" });
     if (!r.ok) return toast(r.error || "移出失败", true);
-    renderSeriesDrawer(); toast("已移出");
+    renderSeriesDrawer(); toast("已移出", false, { undo: true });
   });
-  el("#memberAdd").onclick = async () => {
-    const wid = el("#memberPick").value;
-    if (!wid) return toast("没有可添加的作品", true);
-    const r = await api(`/api/series/${s.id}/members`, { method: "POST", body: { workIds: [wid], role: el("#memberRole").value } });
-    if (!r.ok) return toast(r.error || "添加失败", true);
-    renderSeriesDrawer(); toast("成员已添加");
-  };
   el("#sExpAdd").onclick = async () => {
     const body2 = { date: el("#sExpDate").value, status: el("#sExpStatus").value, content: el("#sExpText").value };
     const r = await api(`/api/series/${s.id}/experience`, { method: "POST", body: body2 });
@@ -1149,7 +1500,7 @@ function renderSeriesDrawer() {
   elAll("[data-sdel]", body).forEach(b => b.onclick = async () => {
     const r = await api(`/api/series/${s.id}/experience/${b.dataset.sdel}`, { method: "DELETE" });
     if (!r.ok) return toast(r.error || "删除失败", true);
-    renderSeriesDrawer();
+    renderSeriesDrawer(); toast("经历已删除", false, { undo: true });
   });
   el("#sSave").onclick = async () => {
     let bgm, backgrounds;
@@ -1167,13 +1518,19 @@ function renderSeriesDrawer() {
     if (!payload.name) return toast("系列名称不能为空", true);
     const r = await api(`/api/series/${s.id}`, { method: "PATCH", body: payload });
     if (!r.ok) return toast(r.error || "保存失败", true);
-     renderSeriesDrawer(); toast("已保存");
+    renderSeriesDrawer(); toast("已保存");
   };
   el("#sDelete").onclick = async () => {
-    if (!confirm(`删除系列《${s.name}》？成员作品不会被删，只会解除归属。`)) return;
+    const ok = await confirmDialog({
+      title: "删除系列",
+      message: `删除系列《${s.name}》？成员作品不会被删，只会解除归属。`,
+      confirmText: "删除系列",
+      danger: true,
+    });
+    if (!ok) return;
     const r = await api(`/api/series/${s.id}`, { method: "DELETE" });
     if (!r.ok) return toast(r.error || "删除失败", true);
-    closeDrawer(); toast("系列已删除");
+    closeDrawer(); toast("系列已删除", false, { undo: true });
   };
 }
 
@@ -1194,7 +1551,7 @@ function modalIsOpen(selector) {
   return !!(m && m.classList.contains("show"));
 }
 function activeOverlayRoot() {
-  for (const sel of ["#addModal", "#seriesModal", "#settingsModal", "#hiddenWorksModal", "#musicModal"]) {
+  for (const sel of ["#confirmModal", "#addModal", "#seriesModal", "#settingsModal", "#hiddenWorksModal", "#musicModal"]) {
     if (modalIsOpen(sel)) return el(`${sel} .modal-box`);
   }
   if (el("#seriesManager")?.classList.contains("show")) return el("#seriesManager");
@@ -1984,59 +2341,91 @@ function renderForm() {
   const extPlatforms = EXTERNAL_SEARCH_PLATFORMS[cat] || [];
   const coverSrc = draftCoverSrc(d);
   const hasCover = Boolean(coverSrc);
+  const isEdit = a.mode === "edit";
   body.innerHTML = `
-    <div class="cover-preview" style="margin-bottom:16px">
-      <div class="cp-box">${hasCover ? `<img id="cpImg" src="${esc(coverSrc)}" onerror="this.style.display='none'">` : `<div class="cover-fallback"><span>${esc(catLabel(cat))}</span></div>`}</div>
-      <div class="cp-info">
-        <div>封面来自：${esc((d.source && (d.source.label || d.source.name)) || "手动")}</div>
-        <div>${d.coverUrl ? "保存时会下载到本地，断网也能显示" : (d.cover ? "已有本地封面，保存时保留" : "没有封面，卡片会显示分类占位图")}</div>
-        <div style="margin-top:6px"><input id="coverUrlInput" class="reason" style="width:100%" placeholder="可粘贴封面图片 URL 替换" value=""></div>
-      </div>
-    </div>
-    <div class="form-grid">
-      <div class="form-section-title full"><span>基本资料</span><small>标题、原名、年份、标签与创作者</small></div>
-      <div class="form-item"><label>标题</label><input id="fTitle" value="${esc(d.title || "")}"></div>
-      <div class="form-item"><label>原名 / 原名副标</label><input id="fOriginal" value="${esc(d.originalTitle || "")}"></div>
-      <div class="form-item"><label>年份</label><input id="fYear" value="${esc(d.year || "")}"></div>
-      <div class="form-item"><label>标签（逗号分隔）</label><input id="fTags" value="${esc((d.tags || []).join("，"))}"></div>
-      <div class="form-item full"><label>创作者（角色：名字，句号分隔）</label><input id="fCreators" value="${esc((d.creators || []).map(c => c.role + "：" + c.name).join("；"))}"></div>
-      <div class="form-section-title full"><span>沉浸体验</span><small>背景图与背景音乐只影响沉浸浏览</small></div>
-      ${ArchiveV2.backgroundEditor.form(d, 'fImmersiveBackgrounds')}
-      ${ArchiveV2.bgmEditor.form(d, 'workBgm')}
-      <div class="form-section-title full"><span>内容与个人记录</span><small>简介和新建时的初始状态</small></div>
-      <div class="form-item full"><label>简介</label><textarea id="fSummary" style="min-height:110px">${esc(d.summary || "")}</textarea></div>
-      ${a.mode === "create" ? `
-      <div class="form-item"><label for="fRating">初始评分（可留空）</label>
-        <input type="number" id="fRating" min="0" max="10" step="0.5" placeholder="0–10">
-      </div>
-      <div class="form-item"><label>第一条经历状态</label>
-        <select id="fFirstStatus">${Object.entries((S.categories.find(c => c.key === cat) || {}).statuses || GENERIC_STATUS)
-          .filter(([k]) => k !== "not_started").map(([k, v]) => `<option value="${k}" ${k === "active" ? "selected" : ""}>${esc(v)}</option>`).join("")}</select>
-      </div>
-      <div class="form-item full"><label>第一条经历内容（可留空）</label><input id="fFirstContent" placeholder="如：开始看了 / 刚买 / 朋友推荐"></div>` : ""}
-      </div>
-    ${a.mode === "edit" ? `
-    <div class="refill-box">
-      <div class="refill-head">
-        <h4>重新获取作品信息</h4>
-        <span class="hint">覆盖标题 / 原名 / 年份 / 标签 / 简介 / 来源字段 / 封面；评分、经历、我的字段保留</span>
-      </div>
-      ${supportsUnifiedBookmarklet(a.category) ? tmdbImportHTML(a) : ""}
-      <div class="source-row" id="rfSources">${rfSources.map(s =>
-        `<button class="source-tab ${rfCur === s ? "active" : ""}" data-rfsrc="${s}" aria-pressed="${rfCur === s}">${esc(S.sourceLabels[s] || s)}</button>`).join("")}</div>
-      <div class="search-row">
-        <input id="rfKeyword" value="${esc(d.title || "")}" placeholder="用标题搜索该来源">
-        <button class="btn btn-primary" id="rfSearch">${ICONS.search} 搜索</button>
-      </div>
-      ${extPlatforms.length ? externalSearchHTML() : ""}
-      <div class="link-row">
-        <input id="rfLink" placeholder="粘贴作品链接或 TMDB / 优书网书签 JSON">
-        <button class="btn" id="rfParse">解析</button>
-      </div>
-      <div class="results" id="rfResults"></div>
+    ${isEdit ? `<div class="seg edit-tabs" role="tablist" aria-label="编辑分区">
+      <button type="button" class="on" role="tab" aria-selected="true" data-edit-tab="basic">基础资料</button>
+      <button type="button" role="tab" aria-selected="false" data-edit-tab="visual">视觉与音乐</button>
+      <button type="button" role="tab" aria-selected="false" data-edit-tab="refill">重新抓取</button>
     </div>` : ""}
-    ${gaps.length ? `<div class="tip">这个分类的常见字段还缺：<div class="gap-list">${gaps.map(g => `<span class="gap-chip">${esc(g)}</span>`).join("")}</div>保存后可点「编辑信息」或用「我的字段」补上，不影响使用。</div>` : ""}
-    ${(d.infobox || []).length ? `<div class="tip">已抓到 ${d.infobox.length} 项来源字段，会在沉浸详情的「来源详情」里展示。</div>` : ""}`;
+    <div data-edit-panel="visual">
+      <div class="cover-preview" style="margin-bottom:16px">
+        <div class="cp-box">${hasCover ? `<img id="cpImg" src="${esc(coverSrc)}" onerror="this.style.display='none'">` : `<div class="cover-fallback"><span>${esc(catLabel(cat))}</span></div>`}</div>
+        <div class="cp-info">
+          <div>封面来自：${esc((d.source && (d.source.label || d.source.name)) || "手动")}</div>
+          <div>${d.coverUrl ? "保存时会下载到本地，断网也能显示" : (d.cover ? "已有本地封面，保存时保留" : "没有封面，卡片会显示分类占位图")}</div>
+          <div style="margin-top:6px"><input id="coverUrlInput" class="reason" style="width:100%" placeholder="可粘贴封面图片 URL 替换" value=""></div>
+        </div>
+      </div>
+      ${isEdit ? `<div class="form-grid">
+        <div class="form-section-title full"><span>沉浸体验</span><small>背景图与背景音乐只影响沉浸浏览</small></div>
+        ${ArchiveV2.backgroundEditor.form(d, 'fImmersiveBackgrounds')}
+        ${ArchiveV2.bgmEditor.form(d, 'workBgm')}
+      </div>` : ""}
+    </div>
+    <div data-edit-panel="basic">
+      <div class="form-grid">
+        <div class="form-section-title full"><span>基本资料</span><small>标题、原名、年份、标签与创作者</small></div>
+        <div class="form-item"><label>标题</label><input id="fTitle" value="${esc(d.title || "")}"></div>
+        <div class="form-item"><label>原名 / 原名副标</label><input id="fOriginal" value="${esc(d.originalTitle || "")}"></div>
+        <div class="form-item"><label>年份</label><input id="fYear" value="${esc(d.year || "")}"></div>
+        <div class="form-item"><label>标签（逗号分隔）</label><input id="fTags" value="${esc((d.tags || []).join("，"))}"></div>
+        <div class="form-item full"><label>创作者（角色：名字，句号分隔）</label><input id="fCreators" value="${esc((d.creators || []).map(c => c.role + "：" + c.name).join("；"))}"></div>
+        ${!isEdit ? `<div class="form-section-title full"><span>沉浸体验</span><small>背景图与背景音乐只影响沉浸浏览</small></div>
+        ${ArchiveV2.backgroundEditor.form(d, 'fImmersiveBackgrounds')}
+        ${ArchiveV2.bgmEditor.form(d, 'workBgm')}` : ""}
+        <div class="form-section-title full"><span>内容与个人记录</span><small>简介和新建时的初始状态</small></div>
+        <div class="form-item full"><label>简介</label><textarea id="fSummary" style="min-height:110px">${esc(d.summary || "")}</textarea></div>
+        ${a.mode === "create" ? `
+        <div class="form-item"><label for="fRating">初始评分（可留空）</label>
+          <input type="number" id="fRating" min="0" max="10" step="0.5" placeholder="0–10">
+        </div>
+        <div class="form-item"><label>第一条经历状态</label>
+          <select id="fFirstStatus">${Object.entries((S.categories.find(c => c.key === cat) || {}).statuses || GENERIC_STATUS)
+            .filter(([k]) => k !== "not_started").map(([k, v]) => `<option value="${k}" ${k === "active" ? "selected" : ""}>${esc(v)}</option>`).join("")}</select>
+        </div>
+        <div class="form-item full"><label>第一条经历内容（可留空）</label><input id="fFirstContent" placeholder="如：开始看了 / 刚买 / 朋友推荐"></div>` : ""}
+      </div>
+      ${gaps.length ? `<div class="tip">这个分类的常见字段还缺：<div class="gap-list">${gaps.map(g => `<span class="gap-chip">${esc(g)}</span>`).join("")}</div>保存后可点「编辑信息」或用「我的字段」补上，不影响使用。</div>` : ""}
+      ${(d.infobox || []).length ? `<div class="tip">已抓到 ${d.infobox.length} 项来源字段，会在沉浸详情的「来源详情」里展示。</div>` : ""}
+    </div>
+    ${isEdit ? `
+    <div data-edit-panel="refill" hidden>
+      <div class="refill-box" style="margin-top:0">
+        <div class="refill-head">
+          <h4>重新获取作品信息</h4>
+          <span class="hint">覆盖标题 / 原名 / 年份 / 标签 / 简介 / 来源字段 / 封面；评分、经历、我的字段保留</span>
+        </div>
+        ${supportsUnifiedBookmarklet(a.category) ? tmdbImportHTML(a) : ""}
+        <div class="source-row" id="rfSources">${rfSources.map(s =>
+          `<button class="source-tab ${rfCur === s ? "active" : ""}" data-rfsrc="${s}" aria-pressed="${rfCur === s}">${esc(S.sourceLabels[s] || s)}</button>`).join("")}</div>
+        <div class="search-row">
+          <input id="rfKeyword" value="${esc(d.title || "")}" placeholder="用标题搜索该来源">
+          <button class="btn btn-primary" id="rfSearch">${ICONS.search} 搜索</button>
+        </div>
+        ${extPlatforms.length ? externalSearchHTML() : ""}
+        <div class="link-row">
+          <input id="rfLink" placeholder="粘贴作品链接或 TMDB / 优书网书签 JSON">
+          <button class="btn" id="rfParse">解析</button>
+        </div>
+        <div class="results" id="rfResults"></div>
+      </div>
+    </div>` : ""}`;
+
+  if (isEdit) {
+    const setEditTab = tab => {
+      elAll("[data-edit-tab]", body).forEach(btn => {
+        const on = btn.dataset.editTab === tab;
+        btn.classList.toggle("on", on);
+        btn.setAttribute("aria-selected", String(on));
+      });
+      elAll("[data-edit-panel]", body).forEach(panel => {
+        panel.hidden = panel.dataset.editPanel !== tab;
+      });
+    };
+    setEditTab("basic");
+    elAll("[data-edit-tab]", body).forEach(btn => btn.onclick = () => setEditTab(btn.dataset.editTab));
+  }
 
   el("#addFoot").innerHTML = a.mode === "edit"
     ? `<button class="btn btn-ghost" id="addCancel">取消</button><button class="btn btn-primary" id="saveWork">保存修改</button>`
@@ -2360,6 +2749,7 @@ function openSettings() {
       <select id="setWorkDetailLayout" class="mini">
         <option value="card">卡片 · 左图右文</option>
         <option value="exhibit"${st.work_detail_layout === "exhibit" ? " selected" : ""}>展厅 · 左文右图</option>
+        <option value="feature"${st.work_detail_layout === "feature" ? " selected" : ""}>分类特色</option>
       </select>
     </div>
     <div class="option-line" style="margin-bottom:16px">
@@ -2448,8 +2838,14 @@ function openSettings() {
     applyAppearance();
   };
   el("#wipeAll").onclick = async () => {
-    if (!confirm("会清空全部作品、经历、评分、系列和封面缓存，确定继续？")) return;
-    if (!confirm("再确认一次：清空后只能靠自动备份恢复。继续？")) return;
+    const ok = await confirmDialog({
+      title: "清空全部数据",
+      message: "会清空全部作品、经历、评分、系列和封面缓存。\n清空后只能靠自动备份恢复。",
+      confirmText: "清空全部",
+      danger: true,
+      requireInput: "清空全部",
+    });
+    if (!ok) return;
     const btn = el("#wipeAll");
     btn.disabled = true; btn.textContent = "清理中…";
     const r = await api("/api/clear-data", { method: "POST", body: { confirm: "清空全部" } });
@@ -2470,7 +2866,7 @@ function openSettings() {
     const file = ev.target.files[0];
     if (!file) return;
     const mode = el("#impMode").value;
-    if (mode === "replace" && !confirm("覆盖会清空当前全部作品，确定？")) { ev.target.value = ""; return; }
+    if (mode === "replace" && !await confirmDialog({ title: "覆盖导入", message: "覆盖会清空当前全部作品，确定继续？", confirmText: "确认覆盖", danger: true })) { ev.target.value = ""; return; }
     const isZip = /\.zip$/i.test(file.name) || /zip/i.test(file.type || "");
     let body;
     if (isZip) {
@@ -2548,18 +2944,390 @@ function bindGlobal() {
      if (await reloadAll()) { if (S.currentSeriesId) renderSeriesDrawer(); toast("数据已同步"); }
     } finally { btn.disabled = false; }
   };
-  el("#searchInput").oninput = (e) => {
-    S.filters.q = e.target.value;
-    if (S.filters.q.trim() && S.view !== "archive") setAppView("archive");
-    renderWall();
+  let searchDropIndex = -1;
+  const extSearch = {
+    active: false,
+    loading: false,
+    keyword: "",
+    items: [],
+    errors: [],
+    stats: null,
+    catFilter: "all",
+    showErrors: false,
+    reqSeq: 0,
   };
+  const normTitleKey = s => String(s || "").trim().toLowerCase().replace(/[\s·:：\-—()（）\[\]【】!！?？'"“”‘’]/g, "");
+  const findExistingWorkForExternal = (it) => {
+    if (!it) return null;
+    const extUrl = String(it.draft?.source?.url || it.ref?.url || "").trim();
+    const extId = it.ref?.id != null ? String(it.ref.id) : "";
+    const candidates = [it.title, it.subtitle].map(normTitleKey).filter(Boolean);
+    return S.works.find(w => {
+      if (w.category !== it.category) return false;
+      const wUrl = String(w.source?.url || "").trim();
+      if (extUrl && wUrl && wUrl === extUrl) return true;
+      if (extId && w.source?.name === it.source && w.source?.id != null && String(w.source.id) === extId) return true;
+      const wTitles = [w.title, w.originalTitle, ...(w.aliases || [])].map(normTitleKey).filter(Boolean);
+      return candidates.some(t => wTitles.includes(t));
+    }) || null;
+  };
+  const closeSearchDropdown = () => {
+    const drop = el("#searchDropdown");
+    extSearch.active = false;
+    searchDropIndex = -1;
+    if (!drop) return;
+    drop.hidden = true;
+    drop.classList.remove("is-external");
+    drop.innerHTML = "";
+  };
+  const renderExternalDropdown = () => {
+    const drop = el("#searchDropdown");
+    if (!drop || !extSearch.active) return;
+    searchDropIndex = -1;
+    drop.classList.add("is-external");
+    if (extSearch.loading) {
+      drop.innerHTML = `
+        <div class="ext-head">
+          <div class="ext-head-title"><b>正在搜索全部外部数据源…</b><small>「${esc(extSearch.keyword)}」· 动漫 / 漫画 / 游戏 / 网文 / 出版书 / 影视剧 / 短剧</small></div>
+          <button type="button" class="ext-close-btn" data-ext-close="1">收起</button>
+        </div>
+        <div class="search-drop-empty">正在并发请求 Bangumi、Steam、豆瓣、微信读书、Cinemeta 等数据源，请稍候…</div>`;
+      drop.hidden = false;
+      return;
+    }
+    const counts = new Map();
+    for (const it of extSearch.items) counts.set(it.category, (counts.get(it.category) || 0) + 1);
+    const knownCats = new Set(CAT_ORDER);
+    const extraCats = [...counts.keys()].filter(k => !knownCats.has(k));
+    const chips = [
+      { key: "all", label: `全部 (${extSearch.items.length})`, count: extSearch.items.length },
+      ...[...CAT_ORDER, ...extraCats].map(k => {
+        const count = counts.get(k) || 0;
+        return { key: k, label: `${catLabel(k)} (${count})`, count };
+      }),
+    ];
+    const filtered = extSearch.catFilter === "all"
+      ? extSearch.items
+      : extSearch.items.filter(it => it.category === extSearch.catFilter);
+
+    const errSummary = extSearch.errors.length
+      ? `<button type="button" class="ext-err-toggle" data-ext-toggle-err="1">${extSearch.errors.length} 个数据源未返回 ${extSearch.showErrors ? "▴" : "▾"}</button>`
+      : "";
+    const errPanel = extSearch.showErrors && extSearch.errors.length
+      ? `<div class="ext-err-box">${extSearch.errors.map(er => `<div><b>${esc(er.categoryLabel)} · ${esc(er.sourceLabel)}</b>：${esc(er.error)}</div>`).join("")}</div>`
+      : "";
+    const catErrors = extSearch.catFilter === "all"
+      ? []
+      : extSearch.errors.filter(er => er.category === extSearch.catFilter);
+
+    const bodyHTML = filtered.length
+      ? `<div class="ext-list">${filtered.map(it => {
+          const origIdx = extSearch.items.indexOf(it);
+          const existing = findExistingWorkForExternal(it);
+          const cLabel = it.categoryLabel || catLabel(it.category);
+          const sLabel = it.sourceLabel || S.sourceLabels[it.source] || it.source;
+          return `<div class="ext-item" data-ext-idx="${origIdx}">
+            <div class="ext-thumb">${it.cover ? `<img src="${esc(it.cover)}" loading="lazy" alt="" onerror="this.style.display='none'">` : `<span>${esc(cLabel)}</span>`}</div>
+            <div class="ext-copy">
+              <div class="ext-badges">
+                <span class="ext-cat-badge" data-cat="${esc(it.category)}">${esc(cLabel)}</span>
+                <span class="ext-src-badge">${esc(sLabel)}</span>
+                ${it.year ? `<span class="ext-year">${esc(it.year)}</span>` : ""}
+              </div>
+              <div class="ext-title"><b>${esc(it.title)}</b>${it.subtitle ? `<small>${esc(it.subtitle)}</small>` : ""}</div>
+              <div class="ext-meta">${esc(it.meta || "")}${it.coverMissing ? " · 该来源无封面" : ""}</div>
+            </div>
+            <div class="ext-actions">
+              ${existing
+                ? `<button type="button" class="btn btn-xs" data-ext-open="${esc(existing.id)}">已在库中 · 查看</button>
+                   <button type="button" class="btn btn-xs btn-ghost" data-ext-add="${origIdx}">仍要添加</button>`
+                : `<button type="button" class="btn btn-primary btn-xs" data-ext-add="${origIdx}">一键添加</button>`}
+            </div>
+          </div>`;
+        }).join("")}</div>`
+      : `<div class="search-drop-empty">${extSearch.catFilter === "all"
+          ? `未在外部数据源中找到「${esc(extSearch.keyword)}」的匹配作品；可展开右上角数据源状态或点击右上「添加作品」粘贴链接导入。`
+          : `「${esc(catLabel(extSearch.catFilter))}」分类暂未搜到「${esc(extSearch.keyword)}」的匹配结果；可尝试英文/原名关键词或点击右上「添加作品」粘贴链接导入。`
+        }${catErrors.length ? `<div class="ext-empty-errors">${catErrors.map(er => `<div>${esc(er.sourceLabel)}：${esc(er.error)}</div>`).join("")}</div>` : ""}</div>`;
+
+    drop.innerHTML = `
+      <div class="ext-head">
+        <div class="ext-head-title"><b>外部搜全站「${esc(extSearch.keyword)}」</b><small>共 ${extSearch.items.length} 条 · 已按分类与来源标注</small></div>
+        <div class="ext-head-tools">${errSummary}<button type="button" class="ext-close-btn" data-ext-close="1">收起</button></div>
+      </div>
+      ${errPanel}
+      <div class="ext-cat-chips" role="tablist" aria-label="按分类筛选外部搜索结果">
+        ${chips.map(c => `<button type="button" class="ext-cat-chip${extSearch.catFilter === c.key ? " is-on" : ""}${c.key !== "all" && !c.count ? " is-zero" : ""}" data-ext-cat="${esc(c.key)}" aria-selected="${extSearch.catFilter === c.key}">${esc(c.label)}</button>`).join("")}
+      </div>
+      ${bodyHTML}`;
+    drop.hidden = false;
+  };
+  const runExternalSearch = async (rawKw) => {
+    const kw = (rawKw != null ? String(rawKw) : (el("#searchInput")?.value || "")).trim();
+    if (!kw) {
+      toast("请先输入要搜索的作品名称", true);
+      el("#searchInput")?.focus();
+      return;
+    }
+    const reqId = ++extSearch.reqSeq;
+    extSearch.active = true;
+    extSearch.loading = true;
+    extSearch.keyword = kw;
+    extSearch.items = [];
+    extSearch.errors = [];
+    extSearch.stats = null;
+    extSearch.catFilter = "all";
+    extSearch.showErrors = false;
+    renderExternalDropdown();
+    const extBtn = el("#searchExternalBtn");
+    if (extBtn) extBtn.setAttribute("aria-busy", "true");
+    const r = await api("/api/search/all", { method: "POST", body: { keyword: kw } });
+    if (extBtn) extBtn.removeAttribute("aria-busy");
+    if (reqId !== extSearch.reqSeq) return;
+    extSearch.loading = false;
+    if (!r.ok) {
+      extSearch.errors = [{ categoryLabel: "外部搜索", sourceLabel: "请求失败", error: r.error || "请稍后重试" }];
+      extSearch.showErrors = true;
+      renderExternalDropdown();
+      return;
+    }
+    extSearch.items = r.items || [];
+    extSearch.errors = r.errors || [];
+    extSearch.stats = r.stats || null;
+    renderExternalDropdown();
+  };
+  const addFromExternalSearch = async (it, btn) => {
+    if (!it) return;
+    let draft = it.draft;
+    if (!draft) {
+      const prevText = btn ? btn.textContent : "";
+      if (btn) { btn.disabled = true; btn.textContent = "读取中…"; }
+      const r = await api("/api/resolve", {
+        method: "POST",
+        body: { source: (it.ref || {}).source || it.source, ref: it.ref, category: it.category },
+      });
+      if (btn) { btn.disabled = false; btn.textContent = prevText || "一键添加"; }
+      if (!r.ok || !r.draft) return toast(r.error || "读取条目详情失败", true);
+      draft = r.draft;
+    }
+    closeSearchDropdown();
+    if (!modalIsOpen("#addModal")) rememberOverlayFocus();
+    el("#addModal")?.classList.remove("is-editing");
+    S.add = {
+      step: 3,
+      category: it.category,
+      source: (draft.source || {}).name || it.source,
+      keyword: it.title || extSearch.keyword,
+      items: [it],
+      draft: JSON.parse(JSON.stringify(draft)),
+      mode: "create",
+      editId: null,
+      busy: false,
+      refItems: [],
+      refSource: null,
+      tmdbRaw: "",
+      tmdbPreview: null,
+      tmdbMode: "merge",
+      youshuRaw: "",
+      youshuPreview: null,
+      youshuApplied: null,
+    };
+    setModalState("#addModal", true);
+    renderAdd();
+    focusAfterRender("#fTitle");
+  };
+  const searchDropItems = () => [...(el("#searchDropdown")?.querySelectorAll(".search-drop-item,.search-drop-all") || [])];
+  const syncSearchDropActive = (nextIndex) => {
+    const items = searchDropItems();
+    if (!items.length) { searchDropIndex = -1; return; }
+    searchDropIndex = ((nextIndex % items.length) + items.length) % items.length;
+    items.forEach((item, idx) => {
+      const active = idx === searchDropIndex;
+      item.classList.toggle("is-active", active);
+      item.setAttribute("aria-selected", active ? "true" : "false");
+      if (active) item.scrollIntoView?.({ block: "nearest" });
+    });
+  };
+  const syncSearchScopeUI = () => {
+    const isFull = S.filters.searchScope === "full";
+    const scopeBtn = el("#searchScopeBtn");
+    if (scopeBtn) {
+      scopeBtn.setAttribute("aria-pressed", String(isFull));
+      scopeBtn.textContent = isFull ? "全文" : "仅标题";
+    }
+    const input = el("#searchInput");
+    if (input) input.placeholder = isFull ? "全文搜标题、标签、简介、经历…（按 / 聚焦）" : "搜标题、原名…（按 / 聚焦）";
+  };
+  const renderSearchDropdown = () => {
+    if (extSearch.active) { renderExternalDropdown(); return; }
+    const drop = el("#searchDropdown");
+    if (!drop) return;
+    drop.classList.remove("is-external");
+    searchDropIndex = -1;
+    const rawQ = (S.filters.q || "").trim();
+    const q = rawQ.toLowerCase();
+    if (!q || S.view === "archive") { drop.hidden = true; drop.innerHTML = ""; return; }
+    const isFull = S.filters.searchScope === "full";
+    const matchedWorks = S.works.filter(w => {
+      const titleHay = [w.title, w.originalTitle, ...(w.aliases || [])].join(" ").toLowerCase();
+      const hay = isFull
+        ? [titleHay, w.summary, ...(w.tags || []), ...(w.experiences || []).map(x => x.content)].join(" ").toLowerCase()
+        : titleHay;
+      return hay.includes(q);
+    });
+    const matchedSeries = S.series.filter(s => {
+      const titleHay = [s.name, s.originalTitle].join(" ").toLowerCase();
+      const hay = isFull ? [titleHay, s.summary, ...(s.tags || [])].join(" ").toLowerCase() : titleHay;
+      return hay.includes(q);
+    });
+    const items = [
+      ...matchedSeries.slice(0, 3).map(s => {
+        const cover = s.coverUrl || (s.members || []).find(m => m.coverUrl)?.coverUrl || "";
+        const cnt = s.memberCount != null ? s.memberCount : (s.members || []).length;
+        return { type: "series", id: s.id, title: s.name, meta: `系列 · ${cnt} 部`, cover, badge: "系列" };
+      }),
+      ...matchedWorks.slice(0, 6).map(w => ({ type: "work", id: w.id, title: w.title, meta: `${catLabel(w.category)} · ${statusLabel(w)}`, cover: w.coverUrl || "", badge: w.rating != null ? `${w.rating}` : "" })),
+    ];
+    const extActionBtn = `<button type="button" class="search-drop-all search-drop-ext" role="option" aria-selected="false" data-drop-ext="1">在全部外部数据源中搜索「${esc(rawQ)}」 ↗</button>`;
+    const total = matchedWorks.length + matchedSeries.length;
+    if (!total) {
+      drop.innerHTML = `<div class="search-drop-empty">没有找到${isFull ? "" : "标题"}匹配「${esc(rawQ)}」的作品或系列</div>`
+        + (!isFull ? `<button type="button" class="search-drop-all" data-drop-full="1">改用全文搜索「${esc(rawQ)}」 ↗</button>` : "")
+        + extActionBtn;
+      drop.hidden = false;
+      return;
+    }
+    drop.innerHTML = items.map(item => `
+      <button type="button" class="search-drop-item" role="option" aria-selected="false" data-drop-type="${item.type}" data-drop-id="${esc(item.id)}">
+        <span class="search-drop-thumb">${item.cover ? `<img src="${esc(item.cover)}" alt="">` : esc(item.type === "series" ? "系列" : "藏")}</span>
+        <span class="search-drop-copy"><b>${esc(item.title)}</b><small>${esc(item.meta)}</small></span>
+        ${item.badge ? `<span class="search-drop-badge">${esc(item.badge)}</span>` : ""}
+      </button>`).join("")
+      + `<button type="button" class="search-drop-all" role="option" aria-selected="false" data-drop-all="1">在作品库查看全部 ${total} 条结果 ↗</button>`
+      + extActionBtn;
+    drop.hidden = false;
+  };
+  el("#searchScopeBtn")?.addEventListener("click", () => {
+    extSearch.active = false;
+    S.filters.searchScope = S.filters.searchScope === "full" ? "title" : "full";
+    syncSearchScopeUI();
+    renderWall();
+    renderSearchDropdown();
+    el("#searchInput")?.focus();
+  });
+  el("#searchExternalBtn")?.addEventListener("click", () => {
+    runExternalSearch();
+  });
+  syncSearchScopeUI();
+  el("#searchInput").oninput = (e) => {
+    extSearch.active = false;
+    extSearch.reqSeq++;
+    S.filters.q = e.target.value;
+    renderWall();
+    renderSearchDropdown();
+  };
+  el("#searchInput").onkeydown = (e) => {
+    const drop = el("#searchDropdown");
+    const dropVisible = drop && !drop.hidden;
+    if (dropVisible && !extSearch.active && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
+      const items = searchDropItems();
+      if (!items.length) return;
+      e.preventDefault();
+      if (e.key === "ArrowDown") syncSearchDropActive(searchDropIndex < 0 ? 0 : searchDropIndex + 1);
+      else syncSearchDropActive(searchDropIndex < 0 ? items.length - 1 : searchDropIndex - 1);
+      return;
+    }
+    if (e.key === "Enter") {
+      if (dropVisible && !extSearch.active && searchDropIndex >= 0) {
+        const activeItem = searchDropItems()[searchDropIndex];
+        if (activeItem) { e.preventDefault(); activeItem.click(); return; }
+      }
+      if (S.view !== "archive" && (S.filters.q || "").trim()) {
+        e.preventDefault();
+        setAppView("archive");
+        renderWall();
+      }
+    } else if (e.key === "Escape") {
+      if (dropVisible) { closeSearchDropdown(); e.stopPropagation(); }
+    }
+  };
+  el("#searchDropdown")?.addEventListener("click", e => {
+    e.stopPropagation?.();
+    if (e.target.closest("[data-ext-close]")) { closeSearchDropdown(); return; }
+    if (e.target.closest("[data-ext-toggle-err]")) {
+      extSearch.showErrors = !extSearch.showErrors;
+      renderExternalDropdown();
+      return;
+    }
+    const catBtn = e.target.closest("[data-ext-cat]");
+    if (catBtn) {
+      extSearch.catFilter = catBtn.dataset.extCat || "all";
+      renderExternalDropdown();
+      const drop = el("#searchDropdown");
+      if (drop) drop.scrollTop = 0;
+      return;
+    }
+    const openBtn = e.target.closest("[data-ext-open]");
+    if (openBtn) {
+      const wid = openBtn.dataset.extOpen;
+      closeSearchDropdown();
+      openCurrentWork(wid);
+      return;
+    }
+    const addBtn = e.target.closest("[data-ext-add]");
+    if (addBtn) {
+      const it = extSearch.items[Number(addBtn.dataset.extAdd)];
+      addFromExternalSearch(it, addBtn);
+      return;
+    }
+    const extTrigger = e.target.closest("[data-drop-ext]");
+    if (extTrigger) {
+      runExternalSearch(S.filters.q);
+      return;
+    }
+    const fullBtn = e.target.closest("[data-drop-full]");
+    if (fullBtn) {
+      S.filters.searchScope = "full";
+      syncSearchScopeUI();
+      renderWall();
+      renderSearchDropdown();
+      return;
+    }
+    const allBtn = e.target.closest("[data-drop-all]");
+    if (allBtn) { closeSearchDropdown(); setAppView("archive"); renderWall(); return; }
+    const item = e.target.closest("[data-drop-type]");
+    if (!item) return;
+    closeSearchDropdown();
+    if (item.dataset.dropType === "series") openCurrentSeries(item.dataset.dropId);
+    else openCurrentWork(item.dataset.dropId);
+  });
+  document.addEventListener("click", e => {
+    const drop = el("#searchDropdown");
+    if (!drop || drop.hidden) return;
+    const path = typeof e.composedPath === "function" ? e.composedPath() : [];
+    const inSearch = Boolean(e.target?.closest?.(".search")) || path.some(node => node === drop || node?.classList?.contains?.("search"));
+    if (!inSearch) closeSearchDropdown();
+  });
   elAll("#sortSelect").forEach(s => s.onchange = (e) => { S.filters.sort = e.target.value; renderWall(); });
   elAll("#timeSelect").forEach(s => s.onchange = (e) => { S.filters.time = e.target.value; renderWall(); });
   el("#addBtn").onclick = openAdd;
   el("#menuBtn").onclick = openSettings;
   el("#musicOpenBtn").onclick = openAudioPlaylist;
   document.addEventListener("archive-music-open", openAudioPlaylist);
-  el("#audioPlayerLaunch").onclick = openAudioPlaylist;
+  el("#audioPlayerLaunch").onclick = () => {
+    const snap = audioPlayer.snapshot();
+    if (snap.track && audioDockCollapsed) setAudioDockCollapsed(false);
+    else openAudioPlaylist();
+  };
+  el("#audioMiniDock")?.addEventListener("click", event => {
+    const action = event.target.closest("[data-dock-action]")?.dataset.dockAction;
+    if (!action || action === "expand") return;
+    if (action === "playlist") openAudioPlaylist();
+    else if (action === "collapse") setAudioDockCollapsed(true);
+    else if (action === "toggle") audioPlayer.play();
+    else if (action === "previous") audioPlayer.previous();
+    else if (action === "next") audioPlayer.next();
+  });
   el("#audioPlayer").addEventListener("click", event => {
     const action = event.target.closest("[data-player-action]")?.dataset.playerAction;
     if (action === "open") openAudioPlaylist();
@@ -2650,7 +3418,8 @@ function bindGlobal() {
       }
     }
     if (e.key === "Escape") {
-      if (el("#addModal").classList.contains("show")) closeAdd();
+      if (el("#confirmModal")?.classList.contains("show")) closeConfirmDialog(false);
+      else if (el("#addModal").classList.contains("show")) closeAdd();
       else if (el("#seriesModal").classList.contains("show")) closeSeriesModal();
       else if (el("#settingsModal").classList.contains("show")) closeSettings();
       else if (el("#hiddenWorksModal").classList.contains("show")) closeHomeManager();

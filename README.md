@@ -59,9 +59,9 @@
 
 ### 方式一：带便携运行时（推荐给"拷走就能用"的场景）
 
-项目目录里放一份 `runtime\python\python.exe`（Windows 便携版 Python），双击 `启动.bat` 即可，无需安装 Python。
+项目目录里放一份 `runtime\python\python.exe`（Windows 便携版 Python），双击 `娱乐档案.exe` 即可，无需安装 Python。原来的 `启动.bat` 也可以打开同一个控制台。
 
-桌面控制台会启动本地服务并打开档案网页。可在窗口中停止、重启、检查更新或查看日志。关闭网页后，仍可在控制台管理服务。退出时可直接关闭控制台并确认停止。默认地址被占用时，控制台会自动换用可用地址。
+桌面控制台会先显示窗口，后台服务就绪后自动打开档案网页。可在窗口中停止、重启、检查更新或查看日志。关闭网页后，仍可在控制台管理服务。退出时可直接关闭控制台并确认停止。默认地址被占用时，控制台会自动换用可用地址。
 
 > 公开仓库里**没有** `runtime/`：它约 43 MB、几千个文件，超过 GitHub 网页上传的单文件 / 文件数限制。需要的话自己下载 Windows embeddable Python 解压到 `runtime\python\`，或直接用方式二。
 
@@ -80,14 +80,15 @@ set GRDAG_PORT=8899   # Windows
 python server.py
 ```
 
-也可双击 `启动命令行.bat` 在命令行窗口运行。若需要打开或管理已运行的实例，双击 `启动.bat` 打开控制台。
+也可双击 `启动命令行.bat` 在命令行窗口运行。若需要打开或管理已运行的实例，双击 `娱乐档案.exe` 打开控制台。
 
 ## 目录结构
 
 ```
 娱乐档案/
 ├─ server.py          # 本地 HTTP 服务、抓取、封面缓存、导入导出
-├─ 启动.bat            # 打开 Windows 桌面控制台
+├─ 娱乐档案.exe        # 打开 Windows 桌面控制台
+├─ 启动.bat            # 兼容原来的 Windows 启动入口
 ├─ desktop.ps1         # 桌面控制台与服务管理
 ├─ 启动命令行.bat      # 保留命令行启动入口
 ├─ web/
@@ -134,8 +135,8 @@ python server.py        # 首次运行会自建 data/、backups/、logs/
 
 克隆下来的仓库没有 `runtime/`（约 43 MB、上千文件，超出仓库体积与网页上传限制）。两种跑法：
 
-1. 本机已有 Python 3.9+：直接 `python server.py`，或双击 `启动.bat`（脚本会自动退回系统 Python）。
-2. 想"拷走就能用"：自己下载 Windows embeddable Python 解压到 `runtime\python\`，再双击 `启动.bat`。
+1. 本机已有 Python 3.9+：直接 `python server.py`，或双击 `娱乐档案.exe`（控制台会自动退回系统 Python）。
+2. 想"拷走就能用"：自己下载 Windows embeddable Python 解压到 `runtime\python\`，再双击 `娱乐档案.exe`。
 
 发布范围、排除项与同步方式见 [发布说明.md](发布说明.md)。
 

@@ -1,4 +1,5 @@
 /* Shared presentation layer for the exhibit, detail drawer, and edit form. */
+@layer pages{
 
 /* Keep the poster wall calm while giving each cover a little depth. */
 .wall.exhibit-grid{
@@ -150,7 +151,10 @@
   #addModal .modal-foot .btn{min-width:0}
   #addModal .modal-foot .btn-primary{min-width:104px}
 }
+}
 
+@layer overrides{
 @media (prefers-reduced-motion:reduce){
   .exhibit-cover > img,.exhibit-series-launch{transition:none}
+}
 }

@@ -1,4 +1,5 @@
 /* 陈列布局：仅作用于作品墙，复用语义主题变量，不影响详情和编辑表单。 */
+@layer tokens{
 :root{
   --exhibit-label-height:144px;
   --exhibit-card-surface:var(--lenso-background-grouped-secondary);
@@ -15,6 +16,8 @@
   --exhibit-status-dropped:var(--lenso-system-red);
   --exhibit-rating-text:var(--lenso-rating);
 }
+}
+@layer pages{
 .wall.exhibit-grid{
   --exhibit-column-width:148px;
   --exhibit-series-span:2;
@@ -93,8 +96,10 @@
 .exhibit-progress{height:4px;flex:none;border-radius:3px;background:var(--exhibit-progress-track);overflow:hidden}
 .exhibit-progress>span{height:100%;display:block;border-radius:inherit;background:var(--exhibit-progress-fill)}
 .exhibit-series-average{font-size:11px;line-height:1.5;color:var(--exhibit-card-muted);font-variant-numeric:tabular-nums}
+}
 
 /* 书架仍是书本与套装盒；几何只影响墙，不进入详情和管理区域。 */
+@layer themes{
 html[data-theme="stage"][data-mode="light"] .wall.exhibit-grid{
   --exhibit-status-completed:color-mix(in srgb,var(--lenso-system-green) 65%,var(--lenso-label-primary));
   --exhibit-status-paused:color-mix(in srgb,var(--lenso-system-orange) 65%,var(--lenso-label-primary));
@@ -117,6 +122,8 @@ html[data-theme="shelf"] .wall.exhibit-grid{
 html[data-theme="shelf"] .wall.exhibit-grid .exhibit-work,
 html[data-theme="shelf"] .wall.exhibit-grid .exhibit-series{border-radius:3px 9px 9px 3px;box-shadow:-2px 4px 0 -1px var(--paper-2),-5px 8px 13px color-mix(in srgb,var(--lenso-glass-shadow) 55%,transparent)}
 html[data-theme="shelf"] .exhibit-label{padding-left:14px;font-family:var(--lenso-font-book)}
+}
+@layer pages{
 @media (hover:hover) and (pointer:fine){
   .wall.exhibit-grid .exhibit-work:hover,.wall.exhibit-grid .exhibit-series:hover{transform:translateY(-3px);box-shadow:0 9px 22px color-mix(in srgb,var(--lenso-glass-shadow) 42%,transparent)}
 }
@@ -131,6 +138,9 @@ html[data-theme="shelf"] .exhibit-label{padding-left:14px;font-family:var(--lens
   html[data-theme="shelf"] .wall.exhibit-grid{grid-template-columns:repeat(auto-fill,min(var(--book-w),calc((100% - 14px)/2)))}
   html[data-theme="shelf"][data-size="large"] .wall.exhibit-grid{grid-template-columns:repeat(auto-fill,min(var(--book-w),100%))}
 }
+}
+@layer overrides{
 @media (prefers-reduced-motion:reduce){
   .wall.exhibit-grid .exhibit-work,.wall.exhibit-grid .exhibit-series{transition:none;transform:none!important}
+}
 }

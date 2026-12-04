@@ -23,9 +23,12 @@ class TestUpdateRelease(unittest.TestCase):
             (self.base / name / "keep").write_bytes(name.encode())
 
     def test_release_package_contains_only_program_files(self):
+        probe = self.base / "web" / (".pea-check-" + "a" * 32 + ".tmp")
+        probe.write_text('{"proof":"test"}', encoding="ascii")
         output = updater.build_package(self.base, self.base / "dist", 2)
         release = updater.validate_release(updater.read_json(output / updater.METADATA))
         with zipfile.ZipFile(output / updater.PACKAGE) as package:
+            self.assertNotIn("web/" + probe.name, package.namelist())
             self.assertTrue(all(updater.allowed_file(name) or name == updater.METADATA for name in package.namelist()))
         self.assertEqual(updater.eligibility(release, "1.8.0", 2), "available")
         self.assertEqual(updater.eligibility(release, "1.9.0", 2), "current")

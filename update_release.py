@@ -413,7 +413,8 @@ def build_package(base, out, schema):
     files.extend(base / name for name in DESKTOP if (base / name).is_file())
     if linked(base / "web"):
         raise UpdateError("web 目录不能是链接")
-    files.extend(sorted(path for path in (base / "web").rglob("*") if path.is_file()))
+    files.extend(sorted(path for path in (base / "web").rglob("*") if path.is_file()
+                        and not re.fullmatch(r"[.]pea-check-[a-f0-9]{32}[.]tmp", path.name)))
     with tempfile.TemporaryDirectory(dir=out) as temp:
         temp = Path(temp)
         candidate = temp / PACKAGE

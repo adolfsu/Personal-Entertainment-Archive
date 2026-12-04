@@ -1,11 +1,13 @@
 /* 首页与全局导航。 */
+@layer overrides{
 [hidden]{display:none!important}
+}
+@layer pages{
 .app-shell{min-height:100vh;margin-left:232px}
 .app-shell .topbar{width:min(1400px,calc(100% - 44px));margin-top:14px}
 .app-main{min-height:calc(100vh - 86px)}
 .topbar-context{color:var(--lenso-label-tertiary);font-size:12px;white-space:nowrap}
 .sidebar-toggle{display:inline-flex;flex:none}
-html[data-home-snap="true"] .topbar .search{display:none}
 
 .app-sidebar{
   position:fixed;z-index:45;inset:0 auto 0 0;width:216px;
@@ -100,16 +102,6 @@ html[data-home-snap="true"] .topbar .search{display:none}
 .home-manager-row input[type=checkbox]{width:18px;height:18px;margin:0;accent-color:var(--lenso-tint)}
 .home-manager-row:has(button){grid-template-columns:minmax(0,1fr) auto auto}
 
-html[data-home-snap="true"]{scroll-snap-type:y mandatory;scroll-behavior:smooth}
-html[data-home-snap="false"]{scroll-snap-type:none}
-html[data-home-snap="true"] .topbar{scroll-snap-align:start}
-
-html[data-theme="shelf"] .sidebar-nav-item[aria-current="page"]{background:rgba(122,80,39,.13);color:#8a5e2e}
-html[data-theme="shelf"][data-mode="dark"] .sidebar-nav-item[aria-current="page"]{color:#e2b97b}
-html[data-theme="shelf"] .home-status{color:var(--lenso-system-green)}
-html[data-theme="shelf"][data-mode="dark"] .home-slide-actions .btn-primary{background:#8a5e2e;color:#fff7e8}
-html[data-theme="shelf"][data-mode="light"] .home-slide-actions .btn-primary{background:#7a5027;color:#fff7e8}
-
 @media(max-width:900px){
   .app-shell{margin-left:0}
   .app-shell .topbar{width:calc(100% - 24px);margin:8px auto 0;top:8px}
@@ -160,7 +152,9 @@ html[data-theme="shelf"][data-mode="light"] .home-slide-actions .btn-primary{bac
   .home-hide-btn{padding:0 4px}
   .home-hide-btn span{display:none}
 }
+}
+@layer overrides{
 @media(prefers-reduced-motion:reduce){
-  html[data-home-snap="true"]{scroll-behavior:auto}
   .app-sidebar,.sidebar-scrim{transition:none}
+}
 }

@@ -18,16 +18,17 @@ try{
 }catch(e){}
 </script>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='12' fill='%23f2f2f7'/%3E%3Crect x='14' y='14' width='36' height='7' rx='2' fill='%230088ff'/%3E%3Cpath d='M18 21v28h28V21' stroke='%230088ff' stroke-width='3' fill='none'/%3E%3Cpath d='M27 33h10' stroke='%230088ff' stroke-width='3'/%3E%3C/svg%3E">
-<link rel="stylesheet" href="/static/style.css?v=1.13.0">
-<link rel="stylesheet" href="/static/presentation.css?v=1.13.0">
-<link rel="stylesheet" href="/static/immersive.css?v=1.13.0">
-<link rel="stylesheet" href="/static/series-immersive.css?v=1.13.0">
-<link rel="stylesheet" href="/static/immersive-audio.css?v=1.13.0">
-<link rel="stylesheet" href="/static/archive-ui.css?v=1.13.0">
-<link rel="stylesheet" href="/static/home.css?v=1.13.0">
-<link rel="stylesheet" href="/static/background-editor.css?v=1.13.0">
-<link rel="stylesheet" href="/static/audio-player.css?v=1.13.0">
-<link rel="stylesheet" href="/static/collection.css?v=1.13.0">
+<link rel="stylesheet" href="/static/style.css?v=1.19.0">
+<link rel="stylesheet" href="/static/presentation.css?v=1.19.0">
+<link rel="stylesheet" href="/static/immersive.css?v=1.19.0">
+<link rel="stylesheet" href="/static/category-detail.css?v=1.19.0">
+<link rel="stylesheet" href="/static/series-immersive.css?v=1.19.0">
+<link rel="stylesheet" href="/static/immersive-audio.css?v=1.19.0">
+<link rel="stylesheet" href="/static/archive-ui.css?v=1.19.0">
+<link rel="stylesheet" href="/static/home.css?v=1.19.0">
+<link rel="stylesheet" href="/static/background-editor.css?v=1.19.0">
+<link rel="stylesheet" href="/static/audio-player.css?v=1.19.0">
+<link rel="stylesheet" href="/static/collection.css?v=1.19.0">
 </head>
 <body>
 
@@ -51,7 +52,6 @@ try{
   <nav class="sidebar-nav collection-categories" id="sideCategories" aria-label="按媒介浏览"></nav>
   <div class="sidebar-spacer"></div>
   <div class="sidebar-global" aria-label="全局操作">
-    <button class="btn btn-primary sidebar-add" id="addBtn"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg><span>添加作品</span></button>
     <button class="sidebar-action" id="undoBtn" title="撤销上一步" aria-label="撤销上一步" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 7 4 12l5 5M4 12h9a6 6 0 0 1 6 6v1"/></svg><span>撤销上一步</span></button>
     <button class="sidebar-action" id="musicOpenBtn" title="音乐列表"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg><span>音乐列表</span></button>
     <div class="sidebar-appearance" aria-label="外观">
@@ -78,9 +78,13 @@ try{
   </div>
   <div class="search">
     <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
-    <input id="searchInput" aria-label="搜索作品" placeholder="搜标题、标签、简介、经历内容…（按 / 聚焦）">
+    <input id="searchInput" aria-label="搜索作品" placeholder="搜标题、原名…（按 / 聚焦）" autocomplete="off">
+    <button type="button" class="search-scope-btn" id="searchScopeBtn" aria-pressed="false" title="切换搜索范围：仅标题 / 全文">仅标题</button>
+    <button type="button" class="search-ext-btn" id="searchExternalBtn" title="一键搜索全部外部数据源（动漫 / 游戏 / 书籍 / 影视 / 网文 / 短剧）">搜外部</button>
+    <div class="search-dropdown" id="searchDropdown" role="listbox" aria-label="快速搜索结果" hidden></div>
   </div>
   <div class="topbar-actions">
+    <button class="btn btn-primary" id="addBtn"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg><span>添加作品</span></button>
     <button class="icon-btn" id="randomWorkBtn" title="随机探索" aria-label="随机探索"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h3c4 0 7 12 11 12h4m-4-4 4 4-4 4M3 18h3c1.5 0 3-2 4-4m4-4c1-2 2-4 4-4h3m-4-4 4 4-4 4"/></svg></button>
   </div>
 </header>
@@ -225,6 +229,28 @@ try{
   </div>
 </div>
 
+<div class="modal confirm-modal" id="confirmModal" role="alertdialog" aria-modal="true" aria-labelledby="confirmTitle" aria-hidden="true">
+  <div class="modal-box">
+    <div class="modal-head">
+      <h2 id="confirmTitle">确认操作</h2>
+      <button class="icon-btn" id="confirmClose" style="margin-left:auto" aria-label="关闭确认框">
+        <svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg>
+      </button>
+    </div>
+    <div class="modal-body">
+      <p class="confirm-message" id="confirmMessage"></p>
+      <div class="confirm-input-wrap" id="confirmInputWrap" hidden>
+        <label for="confirmInput" id="confirmInputLabel"></label>
+        <input id="confirmInput" autocomplete="off">
+      </div>
+    </div>
+    <div class="modal-foot">
+      <button class="btn" id="confirmCancel">取消</button>
+      <button class="btn btn-primary" id="confirmOk">确认</button>
+    </div>
+  </div>
+</div>
+
 <div class="blocker" id="corruptBlock" hidden>
   <div class="blocker-box" role="alertdialog" aria-modal="true" aria-labelledby="corruptTitle">
     <h2 id="corruptTitle">主档案损坏，已停止写入</h2>
@@ -240,22 +266,53 @@ try{
 </div>
 
  </div>
-<button type="button" class="audio-player-launch" id="audioPlayerLaunch" aria-label="打开音乐播放器" title="音乐播放器">
-  <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg><span class="audio-player-launch-state" aria-hidden="true"></span>
-</button>
+<section class="audio-mini-dock" id="audioMiniDock" aria-label="迷你音乐播放器" data-state="empty" data-playing="false">
+  <button type="button" class="audio-player-launch audio-dock-orb" id="audioPlayerLaunch" data-dock-action="expand" aria-label="打开音乐播放器" title="音乐播放器">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>
+    <span class="audio-player-launch-state" aria-hidden="true"></span>
+  </button>
+  <div class="audio-dock-pill">
+    <button type="button" class="audio-dock-track" data-dock-action="playlist" title="打开音乐播放列表">
+      <span class="audio-dock-dot" aria-hidden="true"></span>
+      <span class="audio-dock-copy">
+        <strong data-dock-title>未选择歌曲</strong>
+        <small data-dock-meta>打开音乐列表</small>
+      </span>
+    </button>
+    <div class="audio-dock-controls" role="group" aria-label="播放控制">
+      <button type="button" class="audio-dock-btn" data-dock-action="previous" aria-label="上一首" title="上一首" disabled>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6v12"/><path d="M18 6l-9 6 9 6V6z"/></svg>
+      </button>
+      <button type="button" class="audio-dock-btn audio-dock-toggle" data-dock-action="toggle" aria-label="播放" title="播放 / 暂停">
+        <svg class="ico-play" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5l11 7-11 7V5z"/></svg>
+        <svg class="ico-pause" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5h3v14H8zM14 5h3v14h-3z"/></svg>
+      </button>
+      <button type="button" class="audio-dock-btn" data-dock-action="next" aria-label="下一首" title="下一首" disabled>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6v12"/><path d="M6 6l9 6-9 6V6z"/></svg>
+      </button>
+      <button type="button" class="audio-dock-btn" data-dock-action="playlist" aria-label="打开歌单" title="歌单与模式设置">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h12M4 12h12M4 17h8M19 11v7a2 2 0 1 1-2-2h2"/></svg>
+      </button>
+      <button type="button" class="audio-dock-btn audio-dock-collapse" data-dock-action="collapse" aria-label="收起为图标" title="收起迷你播放条">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m7 10 5 5 5-5"/></svg>
+      </button>
+    </div>
+  </div>
+</section>
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
-<script src="/static/presentation-core.js?v=1.13.0"></script>
-<script src="/static/exhibit-cards.js?v=1.13.0"></script>
-<script src="/static/browse-session.js?v=1.13.0"></script>
-<script src="/static/immersive-background.js?v=1.13.0"></script>
-<script src="/static/background-editor.js?v=1.13.0"></script>
-<script src="/static/work-gallery.js?v=1.13.0"></script>
-<script src="/static/series-immersive.js?v=1.13.0"></script>
-<script src="/static/immersive-audio.js?v=1.13.0"></script>
-<script src="/static/bgm-editor.js?v=1.13.0"></script>
-<script src="/static/home-feed.js?v=1.13.0"></script>
-<script src="/static/collection.js?v=1.13.0"></script>
-<script src="/static/immersive.js?v=1.13.0"></script>
-<script src="/static/app.js?v=1.13.0"></script>
+<script src="/static/presentation-core.js?v=1.19.0"></script>
+<script src="/static/exhibit-cards.js?v=1.19.0"></script>
+<script src="/static/browse-session.js?v=1.19.0"></script>
+<script src="/static/immersive-background.js?v=1.19.0"></script>
+<script src="/static/background-editor.js?v=1.19.0"></script>
+<script src="/static/work-gallery.js?v=1.19.0"></script>
+<script src="/static/series-immersive.js?v=1.19.0"></script>
+<script src="/static/immersive-audio.js?v=1.19.0"></script>
+<script src="/static/bgm-editor.js?v=1.19.0"></script>
+<script src="/static/home-feed.js?v=1.19.0"></script>
+<script src="/static/collection.js?v=1.19.0"></script>
+<script src="/static/category-detail.js?v=1.19.0"></script>
+<script src="/static/immersive.js?v=1.19.0"></script>
+<script src="/static/app.js?v=1.19.0"></script>
 </body>
 </html>

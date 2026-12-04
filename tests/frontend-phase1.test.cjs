@@ -153,7 +153,172 @@ test('all persisted entity mutation routes share the update entry', () => {
     '/api/import','/api/import-records','/api/undo','/api/backups/restore','/api/clear-data','/api/recover/new-start']) {
     assert.equal(a.run(`ArchiveV2.core.isMutation(${JSON.stringify(route)},"POST")`), true);
   }
-  for (const route of ['/api/search','/api/resolve','/api/tmdb/preview','/api/youshu/preview','/api/backups/preview']) {
+  for (const route of ['/api/search','/api/search/all','/api/resolve','/api/tmdb/preview','/api/youshu/preview','/api/backups/preview']) {
     assert.equal(a.run(`ArchiveV2.core.isMutation(${JSON.stringify(route)},"POST")`), false);
   }
+  assert.equal(a.run('ArchiveV2.core.isMutation("/api/series/s/members/w","PATCH")'), true);
+});
+
+test('external search dropdown triggers from local footer, keeps game category, and survives detached click targets', async () => {
+  const dropListeners = {};
+  const docListeners = {};
+  const elements = new Map();
+  const makeEl = sel => {
+    if (!elements.has(sel)) {
+      const listeners = sel === '#searchDropdown' ? dropListeners : {};
+      elements.set(sel, {
+        value: '', hidden: true, innerHTML: '', className: '', scrollTop: 0, dataset: {},
+        style: { setProperty() {} },
+        classList: { contains: () => false, toggle() {}, add() {}, remove() {} },
+        setAttribute() {}, removeAttribute() {}, focus() {},
+        addEventListener(ev, fn) { listeners[ev] = fn; },
+        querySelector() { return makeEl(sel + '>*'); },
+        querySelectorAll: () => [],
+      });
+    }
+    return elements.get(sel);
+  };
+  const payload = {
+    ok: true,
+    items: [
+      { category: 'anime', categoryLabel: '动漫', source: 'bangumi', sourceLabel: 'Bangumi', title: '测试番剧', year: '2025', ref: { id: 1 } },
+    ],
+    errors: [{ category: 'game', categoryLabel: '游戏', source: 'steam', sourceLabel: 'Steam', error: '响应超时' }],
+  };
+  const context = vm.createContext({
+    fetch: async () => response(payload),
+    AbortController, setTimeout, clearTimeout, setInterval, clearInterval,
+    getComputedStyle: () => ({ gridTemplateColumns: '150px 150px' }),
+    localStorage: { getItem: () => null },
+    requestAnimationFrame: callback => callback(),
+    window: { addEventListener() {}, matchMedia: () => ({ addEventListener() {} }) },
+    document: {
+      activeElement: { tagName: 'BODY' }, body: { classList: { contains: () => false } },
+      querySelector: makeEl, querySelectorAll: () => [],
+      addEventListener(ev, fn) { docListeners[ev] = fn; },
+    },
+  });
+  for (const f of ['web/presentation-core.js','web/exhibit-cards.js','web/immersive-audio.js','web/home-feed.js','web/collection.js']) {
+    vm.runInContext(fs.readFileSync(path.join(root, f), 'utf8'), context);
+  }
+  const source = fs.readFileSync(path.join(root, 'web/app.js'), 'utf8');
+  vm.runInContext(source.replace(/applyAppearance\(false\);\s*boot\(\);\s*$/, ''), context);
+  vm.runInContext('renderTabs=()=>{};renderStatusChips=()=>{};renderStats=()=>{};renderWall=()=>{};', context);
+  vm.runInContext('S.filters.q="测试";bindGlobal();', context);
+
+  // 1. Clicking [data-drop-ext] inside #searchDropdown re-renders drop synchronously (detaching target)
+  const drop = elements.get('#searchDropdown');
+  drop.hidden = false;
+  let propStopped = false;
+  dropListeners.click({
+    stopPropagation() { propStopped = true; },
+    target: { closest: sel => sel === '[data-drop-ext]' ? { dataset: { dropExt: '1' } } : null },
+  });
+  assert.equal(propStopped, true);
+  // Wait for async fetch('/api/search/all') to resolve
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(drop.hidden, false);
+  assert.match(drop.innerHTML, /data-ext-cat="game"/);
+  assert.match(drop.innerHTML, /游戏 \(0\)/);
+
+  // 2. Clicking [data-ext-cat="game"] filters cleanly and does NOT hide dropdown
+  propStopped = false;
+  dropListeners.click({
+    stopPropagation() { propStopped = true; },
+    target: { closest: sel => sel === '[data-ext-cat]' ? { dataset: { extCat: 'game' } } : null },
+  });
+  assert.equal(propStopped, true);
+  assert.equal(drop.hidden, false);
+  assert.match(drop.innerHTML, /「游戏」分类暂未搜到/);
+  assert.match(drop.innerHTML, /Steam：响应超时/);
+
+  // 3. Real click outside .search still closes the dropdown
+  docListeners.click({ target: { closest: () => null }, composedPath: () => [] });
+  assert.equal(drop.hidden, true);
+});
+
+test('mini audio dock syncs track metadata, play state, collapse toggle, and dispatch controls', () => {
+  const elements = new Map();
+  const makeChild = (key) => ({
+    textContent: '', disabled: false, attributes: {}, dataset: {},
+    setAttribute(k, v) { this.attributes[k] = v; },
+  });
+  const dockChildren = new Map();
+  const dockQuery = sel => {
+    if (!dockChildren.has(sel)) dockChildren.set(sel, makeChild(sel));
+    return dockChildren.get(sel);
+  };
+  let dockClickHandler = null;
+  const dockEl = {
+    dataset: {},
+    querySelector: dockQuery,
+    addEventListener(ev, fn) { if (ev === 'click') dockClickHandler = fn; },
+  };
+  const launchEl = { dataset: {}, attributes: {}, title: '', setAttribute(k, v) { this.attributes[k] = v; } };
+  elements.set('#audioMiniDock', dockEl);
+  elements.set('#audioPlayerLaunch', launchEl);
+
+  const makeEl = sel => {
+    if (elements.has(sel)) return elements.get(sel);
+    const mock = {
+      hidden: true, innerHTML: '', className: '', dataset: {}, value: '', textContent: '', checked: false,
+      style: { setProperty() {} },
+      classList: { contains: () => false, toggle() {}, add() {}, remove() {} },
+      setAttribute() {}, removeAttribute() {}, addEventListener() {}, focus() {},
+      querySelector(sub) { return makeEl(`${sel} ${sub}`); },
+      querySelectorAll: () => [],
+    };
+    elements.set(sel, mock);
+    return mock;
+  };
+  const stored = new Map();
+  const context = vm.createContext({
+    fetch: async () => response({}),
+    AbortController, setTimeout, clearTimeout, setInterval, clearInterval,
+    getComputedStyle: () => ({ gridTemplateColumns: '150px 150px' }),
+    localStorage: { getItem: k => stored.get(k) ?? null, setItem: (k, v) => stored.set(k, v) },
+    requestAnimationFrame: callback => callback(),
+    window: { addEventListener() {}, matchMedia: () => ({ addEventListener() {} }) },
+    document: {
+      activeElement: { tagName: 'BODY' },
+      body: { classList: { contains: () => false } },
+      querySelector: makeEl, querySelectorAll: () => [], addEventListener() {},
+    },
+  });
+  for (const f of ['web/presentation-core.js','web/exhibit-cards.js','web/immersive-audio.js','web/home-feed.js','web/collection.js']) {
+    vm.runInContext(fs.readFileSync(path.join(root, f), 'utf8'), context);
+  }
+  const source = fs.readFileSync(path.join(root, 'web/app.js'), 'utf8');
+  vm.runInContext(source.replace(/applyAppearance\(false\);\s*boot\(\);\s*$/, ''), context);
+  vm.runInContext('renderTabs=()=>{};renderStatusChips=()=>{};renderStats=()=>{};renderWall=()=>{};bindGlobal();', context);
+
+  // Sync active playing track in global mode
+  context.updateAudioPlayerUI({
+    state: 'playing',
+    mode: 'global',
+    volume: 0.3,
+    shuffle: false,
+    queueCount: 3,
+    target: { title: '星海之诗', artist: '歌手A', workTitle: '星海' },
+    track: { title: '星海之诗', artist: '歌手A', workTitle: '星海' },
+  });
+  assert.equal(dockEl.dataset.playing, 'true');
+  assert.equal(dockEl.dataset.hasTrack, 'true');
+  assert.equal(dockEl.dataset.dockMode, 'pill');
+  assert.equal(dockChildren.get('[data-dock-title]').textContent, '星海之诗');
+  assert.equal(dockChildren.get('[data-dock-meta]').textContent, '全局 · 歌手A');
+  assert.equal(dockChildren.get('[data-dock-action="previous"]').disabled, false);
+  assert.equal(dockChildren.get('[data-dock-action="next"]').disabled, false);
+  assert.equal(launchEl.dataset.playing, 'true');
+
+  // Collapse button switches dock to orb and persists preference
+  dockClickHandler({ target: { closest: () => ({ dataset: { dockAction: 'collapse' } }) } });
+  assert.equal(stored.get('grdag_audio_dock_collapsed'), 'true');
+  assert.equal(dockEl.dataset.dockMode, 'orb');
+
+  // Re-expanding via launch orb restores pill when a track is present
+  vm.runInContext('audioPlayer.snapshot = () => ({ track: { title: "星海之诗" }, state: "playing", mode: "global", volume: 0.3, queueCount: 3 });', context);
+  launchEl.onclick();
+  assert.equal(stored.get('grdag_audio_dock_collapsed'), 'false');
+  assert.equal(dockEl.dataset.dockMode, 'pill');
 });

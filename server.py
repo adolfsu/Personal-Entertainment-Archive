@@ -6,7 +6,9 @@
 职责：数据落盘与备份、元数据抓取与聚合、封面本地化。
 """
 import base64
+import concurrent.futures
 import difflib
+import functools
 import hashlib
 import html as _html
 import io
@@ -20,15 +22,19 @@ import re
 import socket
 import stat
 import struct
+import subprocess
+import tempfile
 import threading
 import time
 import unicodedata
 import uuid
 import webbrowser
 import zipfile
+import zlib
 from contextlib import contextmanager
 from datetime import datetime
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, quote, unquote, urlparse
 from urllib.request import Request, build_opener, ProxyHandler
@@ -1636,12 +1642,20 @@ def weread_draft(ref):
 
 
 # ---------------------------------------------------------------- 源：Steam
+def _steam_get_json(url, timeout=8):
+    """优先走当前代理（若已配置/探测到），代理失败再直连；两者都失败才抛错。"""
+    proxy = resolve_proxy()
+    try:
+        return http_json(url, proxy=proxy, timeout=timeout)
+    except Exception:
+        if proxy:
+            return http_json(url, proxy=None, timeout=timeout)
+        raise
+
+
 def steam_search(keyword, category):
     url = ("https://store.steampowered.com/api/storesearch/?term=" + quote(keyword) + "&l=schinese&cc=CN")
-    try:
-        j = http_json(url)
-    except Exception:
-        return []
+    j = _steam_get_json(url, timeout=6)
     out = []
     for it in (j.get("items") or [])[:10]:
         out.append({
@@ -1660,7 +1674,7 @@ def steam_draft(ref):
     appid = ref.get("id")
     data = {}
     try:
-        j = http_json(f"https://store.steampowered.com/api/appdetails?appids={appid}&l=schinese&cc=CN", timeout=25)
+        j = _steam_get_json(f"https://store.steampowered.com/api/appdetails?appids={appid}&l=schinese&cc=CN", timeout=15)
         data = (j.get(str(appid)) or {}).get("data") or {}
     except Exception:
         data = {}
@@ -1761,13 +1775,22 @@ def bilibili_draft(ref):
 
 
 # ---------------------------------------------------------------- 源：AniList（动漫兜底）
+def _anilist_post_json(payload, timeout=8):
+    headers = {"Content-Type": "application/json", "Accept": "application/json"}
+    proxy = resolve_proxy()
+    try:
+        return http_json("https://graphql.anilist.co", headers=headers, proxy=proxy, data=payload, method="POST", timeout=timeout)
+    except Exception:
+        if proxy:
+            return http_json("https://graphql.anilist.co", headers=headers, proxy=None, data=payload, method="POST", timeout=timeout)
+        raise
+
+
 def anilist_search(keyword, category):
     q = 'query($s:String){Page(perPage:8){media(search:$s,type:ANIME){id title{romaji native} startDate{year} coverImage{large} averageScore}}}'
     payload = json.dumps({"query": q, "variables": {"s": keyword}}).encode("utf-8")
     try:
-        j = http_json("https://graphql.anilist.co", headers={"Content-Type": "application/json",
-                                                             "Accept": "application/json"},
-                      data=payload, method="POST")
+        j = _anilist_post_json(payload, timeout=6)
     except Exception:
         return []
     media = ((j.get("data") or {}).get("Page") or {}).get("media") or []
@@ -1787,7 +1810,7 @@ def anilist_search(keyword, category):
 def anilist_draft(ref):
     q = 'query($id:Int){Media(id:$id,type:ANIME){id title{romaji native} startDate{year month day} coverImage{large} averageScore description(asHtml:false) genres studios(isMain:true){nodes{name}} staff(perPage:4){nodes{name{full} primaryOccupations}}}}'
     payload = json.dumps({"query": q, "variables": {"id": ref.get("id")}}).encode("utf-8")
-    j = http_json("https://graphql.anilist.co", headers={"Content-Type": "application/json"}, data=payload, method="POST")
+    j = _anilist_post_json(payload, timeout=10)
     m = (j.get("data") or {}).get("Media") or {}
     studios = [n.get("name") for n in ((m.get("studios") or {}).get("nodes") or [])]
     return {
@@ -2646,6 +2669,482 @@ def apply_immersive_background(target, payload):
         else:
             target.pop("immersiveBackgroundUrls", None)
             target.pop("immersiveBackgroundUrl", None)
+
+
+# 桌面控制台按显示高度统计本地沉浸图。同一份图片可能绑定到多个作品或系列。
+UPSCALE_GROUPS = (
+    ("720p", "约 720p", "低于 900", 900, 1440),
+    ("1080p", "约 1080p", "900–1259", 1260, 1440),
+    ("1440p", "约 1440p", "1260–1799", 1800, 2160),
+    ("2160p", "约 2160p", "1800–2399", 2400, 2160),
+    ("higher", "更高分辨率", "2400 及以上", float("inf"), 2880),
+)
+UPSCALE_TARGETS = (1080, 1440, 2160, 2880)
+
+
+def background_slots(item):
+    urls = item.get("immersiveBackgroundUrls")
+    return urls if isinstance(urls, list) else [item.get("immersiveBackgroundUrl")]
+
+
+def gif_frame_status(raw):
+    if len(raw) < 13:
+        return "图片无法读取"
+
+    def table_size(flags):
+        return 3 * (2 << (flags & 7)) if flags & 128 else 0
+
+    pos = 13 + table_size(raw[10])
+    frames = 0
+    while pos < len(raw):
+        block = raw[pos]
+        if block == 0x3b:
+            return "" if frames else "图片无法读取"
+        if block == 0x2c and pos + 10 < len(raw):
+            frames += 1
+            if frames > 1:
+                return "动图"
+            pos += 11 + table_size(raw[pos + 9])
+        elif block == 0x21:
+            pos += 2
+        else:
+            break
+        while pos < len(raw) and raw[pos]:
+            pos += 1 + raw[pos]
+        pos += 1
+    return "图片无法读取"
+
+
+def upscale_metadata(raw):
+    """Read orientation from the container's EXIF record, and identify animation before decoding."""
+    ext = _image_ext(raw, "")
+    exif = b""
+    if ext == ".gif":
+        return 1, gif_frame_status(raw)
+    if ext == ".jpg":
+        pos = 2
+        while pos + 4 <= len(raw) and raw[pos] == 255:
+            marker = raw[pos + 1]
+            if marker in (0xda, 0xd9):
+                break
+            if marker == 255:
+                pos += 1
+                continue
+            length = int.from_bytes(raw[pos + 2:pos + 4], "big")
+            if length < 2:
+                break
+            if marker == 0xe1 and raw[pos + 4:pos + 10] == b"Exif\0\0":
+                exif = raw[pos + 10:pos + 2 + length]
+                break
+            pos += 2 + length
+    else:
+        png = ext == ".png"
+        pos = 8 if png else 12
+        while pos + 8 <= len(raw):
+            head = raw[pos:pos + 8]
+            kind = head[4:] if png else head[:4]
+            length = int.from_bytes(head[:4], "big") if png else int.from_bytes(head[4:], "little")
+            if kind in (b"acTL", b"ANIM", b"ANMF"):
+                return 1, "动图"
+            if kind in (b"EXIF", b"eXIf"):
+                exif = raw[pos + 8:pos + 8 + length].removeprefix(b"Exif\0\0")
+            pos += 8 + length + (4 if png else length % 2)
+    if len(exif) >= 8 and exif[:4] in (b"II*\0", b"MM\0*"):
+        order = "little" if exif[:2] == b"II" else "big"
+        offset = int.from_bytes(exif[4:8], order)
+        count = int.from_bytes(exif[offset:offset + 2], order)
+        for p in range(offset + 2, min(offset + 2 + count * 12, len(exif) - 11), 12):
+            if int.from_bytes(exif[p:p + 2], order) == 274:
+                value = int.from_bytes(exif[p + 8:p + 10], order)
+                if 1 <= value <= 8:
+                    return value, ""
+    return 1, ""
+
+
+@functools.lru_cache(maxsize=2048)
+def upscale_file_info(path, size, mtime, ctime):
+    # The file identity in the cache key also catches older archives edited in place.
+    if size > BACKGROUND_IMAGE_LIMIT:
+        return None, "超过 20 MB"
+    raw = Path(path).read_bytes()
+    dimensions = _image_size(raw)
+    if not dimensions:
+        return None, "图片无法读取"
+    orientation, reason = upscale_metadata(raw)
+    if reason:
+        return None, reason
+    w, h = dimensions
+    return (hashlib.sha256(raw).hexdigest(), w, h, orientation), ""
+
+
+def upscale_source(name):
+    with _media_lock:
+        path = find_media("covers", name)
+        if not path:
+            return None, "文件缺失"
+        st = os.stat(path)
+        return upscale_file_info(path, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def upscale_inventory():
+    with _lock:
+        lib = load_library()
+    owners = {}
+    for collection in ("works", "series"):
+        for item in lib[collection]:
+            if not isinstance(item, dict) or not isinstance(item.get("id"), str):
+                continue
+            for url in background_slots(item):
+                if isinstance(url, str) and url.strip():
+                    owners.setdefault(url.strip().lstrip("/"), []).append(
+                        (collection, item["id"], item.get("title") or item.get("name") or item["id"]))
+    rows, excluded = {}, {}
+    for url, uses in owners.items():
+        info, reason = None, "外链"
+        if url.startswith("covers/"):
+            try:
+                info, reason = upscale_source(url[7:])
+            except (ValueError, OSError):
+                reason = "图片无法读取"
+        if not info:
+            excluded[reason] = excluded.get(reason, 0) + 1
+            continue
+        digest, w, h, orientation = info
+        height = w if orientation >= 5 else h
+        group = next(g[0] for g in UPSCALE_GROUPS if height < g[3])
+        row = rows.setdefault(digest, dict(digest=digest, width=w, height=h, orientation=orientation,
+                                          displayHeight=height, group=group, uses={}, title=uses[0][2]))
+        row["uses"][url] = sorted({(kind, key) for kind, key, _ in uses})
+    groups = []
+    for key, label, span, _, recommended in UPSCALE_GROUPS:
+        members = sorted((r for r in rows.values() if r["group"] == key), key=lambda r: r["digest"])
+        selection = [(r["digest"], r["uses"]) for r in members]
+        groups.append(dict(id=key, label=label, span=span, recommended=recommended, count=len(members),
+                           eligible={str(t): sum(r["displayHeight"] < t for r in members) for t in UPSCALE_TARGETS},
+                           token=hashlib.sha256(json.dumps(selection, sort_keys=True).encode()).hexdigest()))
+    return {"groups": groups, "excluded": excluded}, rows
+
+
+# The five upstream Git blobs match the Windows 2.15.0 release byte-for-byte.
+UPSCALE_REV = "4f39acfc6f88260d105920a64deff8431d5e1544"
+UPSCALE_FILES = {
+    "bin/upscayl-bin.exe": (6467072, "704fd622984220c8c646a8dff4c7eba1cc62fbb8c47383996f38571f76b73fbf"),
+    "bin/vcomp140.dll": (196688, "d49b394de1154176b39611c37c669ebff50aa5a818dbd5ff3d2214a299368ddd"),
+    "bin/vcomp140d.dll": (223344, "879ff638ac1c12a436ad794fb4bbbaf06ac4b43a980ebe5509f56acde2f3e5ab"),
+    "models/upscayl-lite-4x.bin": (2435272, "85ee266b632a765a725425ba6a5620c088c8aa2939a03063b2d83b3462724cc1"),
+    "models/upscayl-lite-4x.param": (5019, "22174924330297357434ad21ed0af7f4b820008d2a502b492754d130d4142714"),
+}
+
+
+def upscale_component():
+    return Path(BASE_DIR) / ".pea-control" / "upscayl-2.15.0"
+
+
+def upscale_locations():
+    yield upscale_component()
+    yield Path(BASE_DIR).parent / "Upscayl" / "resources"
+    for var, sub in (("ProgramFiles", "Upscayl"), ("LOCALAPPDATA", "Programs/Upscayl"),
+                     ("LOCALAPPDATA", "Upscayl")):
+        if os.environ.get(var):
+            yield Path(os.environ[var]) / sub / "resources"
+
+
+def has_upscale_files(folder):
+    return all((folder / name).is_file() for name in UPSCALE_FILES)
+
+
+def fetch_upscale_file(name, size, checksum):
+    relative = "resources/" + ("win/" if name.startswith("bin/") else "") + name
+    urls = (f"https://raw.githubusercontent.com/upscayl/upscayl/{UPSCALE_REV}/{relative}",
+            f"https://cdn.jsdelivr.net/gh/upscayl/upscayl@{UPSCALE_REV}/{relative}")
+    for url in urls:
+        try:
+            with update_release.open_release(url, {urlparse(url).hostname}) as response:
+                raw = response.read(size + 1)
+            if len(raw) == size and hashlib.sha256(raw).hexdigest() == checksum:
+                return raw
+        except (OSError, update_release.UpdateError):
+            pass
+    raise ValueError(f"{name} 下载或校验失败。可重试，或选择本机 Upscayl 2.15.0 目录。")
+
+
+def prepare_upscale_component(folder, download, report, check):
+    dest = upscale_component()
+    if folder:
+        selected = Path(folder)
+        if not selected.is_absolute() or selected.drive.startswith("\\\\"):
+            raise ValueError("请选择本机磁盘上的 Upscayl 目录")
+        candidates = [selected, selected / "resources"]
+    else:
+        candidates = list(upscale_locations())
+    sources = [p for p in candidates if has_upscale_files(p)]
+    if not sources and not download:
+        raise ValueError("未找到完整组件，请点「一键安装组件」或选择 Upscayl 2.15.0 目录")
+    dest.parent.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=dest.parent, prefix="upscayl-install-") as temp:
+        pending = Path(temp)
+        for name, (size, checksum) in UPSCALE_FILES.items():
+            check()
+            raw = None
+            for source in sources:
+                path = source / name
+                if path.stat().st_size == size and update_release.digest_file(path) == checksum:
+                    if source == dest:
+                        break
+                    raw = path.read_bytes()
+                    break
+            else:
+                if not download:
+                    raise ValueError("组件与 Upscayl 2.15.0 不匹配，请一键安装兼容版本")
+                report("正在下载 " + name.split("/")[-1])
+                raw = fetch_upscale_file(name, size, checksum)
+            if raw is not None:
+                if len(raw) != size or hashlib.sha256(raw).hexdigest() != checksum:
+                    raise ValueError("组件文件已改变，请重试")
+                path = pending / name
+                path.parent.mkdir(exist_ok=True)
+                path.write_bytes(raw)
+        check()
+        for name in UPSCALE_FILES:
+            if (pending / name).exists():
+                path = dest / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                os.replace(pending / name, path)
+    return dest
+
+
+class UpscaleCancelled(Exception):
+    pass
+
+
+def run_upscale_process(args, cwd, check, timeout):
+    with subprocess.Popen(args, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as proc:
+        deadline = time.monotonic() + timeout
+        try:
+            while True:
+                check()
+                try:
+                    output = proc.communicate(timeout=0.4)[0]
+                    break
+                except subprocess.TimeoutExpired:
+                    if time.monotonic() >= deadline:
+                        raise ValueError("图片处理超时，请检查显卡驱动或选用较低的目标高度")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.communicate()
+    if proc.returncode:
+        log_event("upscale", "process", "fail", output.decode("utf-8", "replace")[-1600:], logging.WARNING)
+        raise ValueError("图像处理失败，请检查图片和支持 Vulkan 的显卡驱动。详情见日志。")
+
+
+def render_upscale(component, stage, raw, row, target, check):
+    w, h, rotation = row["width"], row["height"], row["orientation"]
+    display_w, display_h = (h, w) if rotation >= 5 else (w, h)
+    width = max(1, (display_w * target + display_h // 2) // display_h)
+    ext = _image_ext(raw, "")
+    source = "input" + ext
+    (stage / source).write_bytes(raw)
+    intermediate = stage / "ai.png"
+    current_height = display_h
+    while current_height < target:
+        scale = "2" if target <= 2 * current_height else "4"
+        run_upscale_process([str(component / "bin/upscayl-bin.exe"), "-i", source, "-o", intermediate.name,
+                             "-m", str(component / "models"), "-n", "upscayl-lite-4x", "-z", "4",
+                             "-s", scale, "-j", "1:1:1", "-f", "png"], stage, check, 600)
+        if not intermediate.is_file():
+            raise ValueError("引擎没有生成图片，请检查显卡的 Vulkan 驱动和显存")
+        with intermediate.open("rb") as stream:
+            size = _image_size(stream.read(32))
+        if not size or size[0] * h != size[1] * w:
+            raise ValueError("引擎输出的宽高比异常")
+        next_height = size[0] if rotation >= 5 else size[1]
+        if next_height <= current_height:
+            raise ValueError("引擎没有放大图片")
+        current_height = next_height
+        if current_height < target:
+            source = "pass.png"
+            intermediate.replace(stage / source)
+    powershell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    script = Path(__file__).resolve().with_name("desktop.ps1")
+    fmt = "jpg" if ext == ".jpg" else "png"
+    run_upscale_process([str(powershell), "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                         "-File", str(script), "-FinishUpscale", "-OriginalWidth", str(w), "-OriginalHeight", str(h),
+                         "-ResultWidth", str(width), "-ResultHeight", str(target), "-Orientation", str(rotation),
+                         "-ResultFormat", fmt], stage, check, 120)
+    path = stage / ("result." + fmt)
+    if path.stat().st_size > BACKGROUND_IMAGE_LIMIT:
+        raise ValueError("成图超过档案单张 20 MB 限制，请选择较低的目标高度")
+    result = path.read_bytes()
+    if _image_size(result) != (width, target) or _image_ext(result, "") != "." + fmt:
+        raise ValueError("成图尺寸或格式未通过校验")
+    return result, "." + fmt
+
+
+def probe_upscale(component, check):
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+    w, h = 37, 23
+    pixels = b"".join(b"\0" + bytes(channel for x in range(w) for channel in (x * 6, y * 10, 95))
+                      for y in range(h))
+    raw = (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+           + chunk(b"IDAT", zlib.compress(pixels)) + chunk(b"IEND", b""))
+    with tempfile.TemporaryDirectory(prefix="pea-gpu-") as temp:
+        render_upscale(component, Path(temp), raw, dict(width=w, height=h, orientation=1), 43, check)
+
+
+def commit_upscale(prepared):
+    replacements = {}
+    with _lock, _media_lock:
+        lib = load_library()
+        for row, path, name in prepared:
+            for url, owners in row["uses"].items():
+                current, _ = upscale_source(url[7:])
+                if current and current[0] == row["digest"]:
+                    for owner in owners:
+                        replacements.setdefault(owner, {})[url] = (row["digest"], path, name)
+        used, bindings = {}, 0
+        for collection in ("works", "series"):
+            for item in lib[collection]:
+                changes = replacements.get((collection, item.get("id"))) if isinstance(item, dict) else None
+                if not changes:
+                    continue
+                slots = list(background_slots(item))
+                changed = False
+                for i, value in enumerate(slots):
+                    match = changes.get(value.strip().lstrip("/")) if isinstance(value, str) else None
+                    if match:
+                        digest, path, name = match
+                        slots[i] = "/covers/" + name
+                        used[digest] = (path, name)
+                        bindings += 1
+                        changed = True
+                if changed:
+                    # Replace the slots in their current order, including in legacy single-image records.
+                    item["immersiveBackgroundUrls"] = slots
+                    item["immersiveBackgroundUrl"] = slots[0]
+        if used:
+            if not snapshot_library(lib["settings"].get("backup_keep", 30)):
+                raise ValueError("无法建立写前备份，已停止应用高清图")
+            for path, name in used.values():
+                store_media("covers", name, path.read_bytes(), touch=True)
+            save_library(lib, snapshot=False)
+    return len(used), bindings
+
+
+class UpscaleJobs:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.cancel = threading.Event()
+        self.thread = None
+        self.closing = False
+        self.tested = False
+        self.state = {"phase": "idle", "active": False, "message": "", "issues": []}
+
+    def status(self):
+        with self.lock:
+            return {**self.state, "tested": self.tested, "present": any(has_upscale_files(p) for p in upscale_locations())}
+
+    def publish(self, **changes):
+        with self.lock:
+            self.state.update(changes)
+
+    def check(self):
+        if self.cancel.is_set():
+            raise UpscaleCancelled()
+
+    def stop(self, closing=False):
+        with self.lock:
+            self.closing |= closing
+            if self.state["phase"] != "committing":
+                self.cancel.set()
+            thread = self.thread
+        if closing and thread:
+            thread.join()
+
+    def start(self, operation, body):
+        if os.name != "nt":
+            raise ValueError("高清化组件目前支持 Windows")
+        if operation == "start" and (body.get("group") not in [g[0] for g in UPSCALE_GROUPS]
+                                     or type(body.get("height")) is not int or body["height"] not in UPSCALE_TARGETS
+                                     or not isinstance(body.get("token"), str)):
+            raise ValueError("请刷新分组并选择目标高度")
+        folder = body.get("folder", "")
+        if not isinstance(folder, str) or len(folder) > 1024:
+            raise ValueError("组件目录无效")
+        with self.lock:
+            if self.closing or self.state["active"]:
+                raise ValueError("已有任务正在运行，请稍候")
+            self.cancel.clear()
+            self.state = dict(phase="preparing", active=True, message="正在检查组件…", done=0, total=0, issues=[])
+            self.thread = threading.Thread(target=self.run, args=(operation, body), name="upscale")
+            self.thread.start()
+
+    def run(self, operation, body):
+        try:
+            rows = []
+            if operation == "start":
+                catalog, inventory = upscale_inventory()
+                group = next(g for g in catalog["groups"] if g["id"] == body["group"])
+                if group["token"] != body["token"]:
+                    raise ValueError("这组图片已有变化，请刷新后重新选择")
+                rows = [r for r in inventory.values() if r["group"] == body["group"] and r["displayHeight"] < body["height"]]
+                if not rows:
+                    raise ValueError("这组没有低于目标高度的图片")
+            self.check()
+            component = prepare_upscale_component(body.get("folder"), operation == "install",
+                                                  lambda msg: self.publish(message=msg), self.check)
+            if operation != "start" or not self.tested:
+                self.publish(message="正在用测试图检测显卡和成图尺寸…")
+                self.tested = False
+                probe_upscale(component, self.check)
+                self.tested = True
+            if operation == "start":
+                message = self.batch(component, rows, body["height"])
+            else:
+                message = "组件就绪，显卡试跑和尺寸校验已通过。"
+            self.publish(phase="finished", active=False, message=message)
+        except UpscaleCancelled:
+            self.publish(phase="cancelled", active=False, message="本批已取消，档案保留原图。")
+        except Exception as exc:
+            log_event("upscale", operation, "fail", str(exc), logging.WARNING)
+            self.publish(phase="failed", active=False, message=str(exc))
+
+    def batch(self, component, rows, height):
+        prepared, issues = [], []
+        with tempfile.TemporaryDirectory(prefix="pea-upscale-") as temp:
+            root = Path(temp)
+            for i, row in enumerate(rows):
+                self.check()
+                self.publish(phase="running", total=len(rows), done=i, message=f"正在处理 {row['title']}")
+                try:
+                    raw = None
+                    with _media_lock:
+                        for url in row["uses"]:
+                            path = find_media("covers", url[7:])
+                            if path:
+                                candidate = Path(path).read_bytes()
+                                if hashlib.sha256(candidate).hexdigest() == row["digest"]:
+                                    raw = candidate
+                                    break
+                    if raw is None:
+                        raise ValueError("原图已变更或移除")
+                    with tempfile.TemporaryDirectory(dir=root) as stage:
+                        output, ext = render_upscale(component, Path(stage), raw, row, height, self.check)
+                    name = "background_" + hashlib.sha256(output).hexdigest() + ext
+                    path = root / name
+                    path.write_bytes(output)
+                    prepared.append((row, path, name))
+                except (OSError, ValueError) as exc:
+                    issues.append(f"{row['title']}（{row['width']} × {row['height']}） · {exc}")
+                    self.publish(issues=list(issues))
+            with self.lock:
+                self.check()
+                self.state.update(phase="committing", done=len(rows), message="正在保存并更新轮播绑定…")
+            saved, bindings = commit_upscale(prepared)
+        skipped = len(prepared) - saved
+        return f"已高清化 {saved} 张，更新 {bindings} 处绑定。绑定变更跳过 {skipped} 张，失败 {len(issues)} 张。"
 
 
 def validate_bgm(value):
@@ -3674,6 +4173,15 @@ def normalize_series(payload, existing=None):
     s.setdefault("rating", None)
     s.setdefault("ratingHistory", [])
     s.setdefault("experiences", [])
+    raw_order = payload.get("memberOrder", s.get("memberOrder"))
+    if isinstance(raw_order, list):
+        seen_order, clean_order = set(), []
+        for wid in raw_order:
+            ws = str(wid or "").strip()
+            if ws and ws not in seen_order:
+                seen_order.add(ws)
+                clean_order.append(ws)
+        s["memberOrder"] = clean_order
     s["createdAt"] = s.get("createdAt") or now_iso()
     s["updatedAt"] = now_iso()
     apply_immersive_background(s, payload)
@@ -3699,7 +4207,13 @@ def series_view(s, lib):
             "role": link.get("role") or "main", "required": bool(link.get("required", True)),
             "lastExperienceAt": max([e.get("date") or "" for e in (w.get("experiences") or [])], default=""),
         })
-    members.sort(key=lambda m: (m.get("year") or "9999", m.get("title") or ""))
+    order_list = s.get("memberOrder") or []
+    if order_list:
+        order_index = {wid: idx for idx, wid in enumerate(order_list)}
+        default_pos = len(order_index)
+        members.sort(key=lambda m: (order_index.get(m["id"], default_pos), m.get("year") or "9999", m.get("title") or ""))
+    else:
+        members.sort(key=lambda m: (m.get("year") or "9999", m.get("title") or ""))
     total = len(members)
     cnt = {}
     for m in members:
@@ -3877,7 +4391,13 @@ class Handler(BaseHTTPRequestHandler):
         qs = parse_qs(u.query)
         try:
             if p == "/api/update/health":
-                return self.send_json({"version": VERSION, "instance": getattr(self.server, "instance", "")})
+                return self.send_json({"version": VERSION, "instance": getattr(self.server, "instance", ""),
+                                       "upscale": hasattr(self.server, "upscale")})
+            if p == "/api/upscale/catalog":
+                catalog, _ = upscale_inventory()
+                return self.send_json({"ok": True, **catalog})
+            if p == "/api/upscale/status":
+                return self.send_json({"ok": True, **self.server.upscale.status()})
             if p == "/api/update/status":
                 return self.send_json({"ok": True, **update_release.update_state(update_release.state_dir(update_release.Path(BASE_DIR)))})
             if p == "/api/update/check":
@@ -3974,11 +4494,24 @@ class Handler(BaseHTTPRequestHandler):
             if coordinator and (coordinator.ready or coordinator.stopping):
                 self.close_connection = True
                 return self.send_json({"ok": False, "error": "服务正在关闭，请稍后重试"}, 503)
-            if p == "/api/update/install":
+            if p.startswith("/api/upscale/") or p == "/api/update/install":
                 origin = f"http://127.0.0.1:{self.server.server_address[1]}"
                 if (self.headers.get("Origin") != origin or self.headers.get("Host") != origin[7:] or
                         self.headers.get("Content-Type", "").split(";")[0] != "application/json"):
-                    return self.send_json({"ok": False, "error": "请从本机设置页发起更新"}, 403)
+                    return self.send_json({"ok": False, "error": "请从本机控制台或设置页发起操作"}, 403)
+            if p.startswith("/api/upscale/"):
+                operation = p.removeprefix("/api/upscale/")
+                body = self.read_body()
+                if not isinstance(body, dict):
+                    raise ValueError("操作参数无效")
+                if operation == "cancel":
+                    self.server.upscale.stop()
+                elif operation in ("install", "detect", "start"):
+                    self.server.upscale.start(operation, body)
+                else:
+                    return self.send_json({"ok": False, "error": "未知高清化操作"}, 404)
+                return self.send_json({"ok": True, **self.server.upscale.status()}, 202)
+            if p == "/api/update/install":
                 if not coordinator:
                     return self.send_json({"ok": False, "error": "更新服务尚未启动"}, 503)
                 body = self.read_body()
@@ -4005,6 +4538,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json({"ok": True, "image": save_immersive_image(body.get("url"))})
             if p == "/api/search":
                 return self.handle_search(body)
+            if p == "/api/search/all":
+                return self.handle_search_all(body)
             if p == "/api/resolve":
                 return self.handle_resolve(body)
             if p == "/api/tmdb/preview":
@@ -4101,6 +4636,9 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json({"ok": False, "error": f"{type(e).__name__}: {e}"}, 500)
 
     def _patch(self, u, body):
+        m = re.match(r"^/api/series/([^/]+)/members/([^/]+)$", u.path)
+        if m:
+            return self.handle_series_member_update(m.group(1), m.group(2), body)
         m = re.match(r"^/api/series/([^/]+)$", u.path)
         if m:
             return self.handle_series_update(m.group(1), body)
@@ -4157,12 +4695,17 @@ class Handler(BaseHTTPRequestHandler):
         with _lock:
             lib = load_library()
             if ms3:
+                sid, wid = ms3.group(1), ms3.group(2)
                 for w in lib["works"]:
-                    if w["id"] == ms3.group(2):
-                        w["seriesLinks"] = [l for l in (w.get("seriesLinks") or []) if l.get("id") != ms3.group(1)]
+                    if w["id"] == wid:
+                        w["seriesLinks"] = [l for l in (w.get("seriesLinks") or []) if l.get("id") != sid]
                         w["updatedAt"] = now_iso()
+                for s in lib.get("series", []):
+                    if s["id"] == sid and isinstance(s.get("memberOrder"), list):
+                        s["memberOrder"] = [x for x in s["memberOrder"] if x != wid]
+                        s["updatedAt"] = now_iso()
                 save_library(lib)
-                return self.send_series(lib, ms3.group(1))
+                return self.send_series(lib, sid)
             if ms2:
                 for s in lib["series"]:
                     if s["id"] == ms2.group(1):
@@ -4218,6 +4761,110 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:
             return self.send_json({"ok": False, "error": f"{type(e).__name__}: {e}"}, 200)
         return self.send_json({"ok": True, "items": items, "source": source})
+
+    def handle_search_all(self, body):
+        kw = (body.get("keyword") or "").strip()
+        if not kw:
+            return self.send_json({"ok": False, "error": "请输入关键词"}, 400)
+        cat_filter = body.get("categories")
+        cat_keys = [c for c in cat_filter if c in CATEGORIES] if isinstance(cat_filter, list) and cat_filter else list(CATEGORIES.keys())
+        search_fns = {
+            "bangumi": bangumi_search, "douban": douban_search, "weread": weread_search,
+            "steam": steam_search, "bilibili": bilibili_search, "cinemeta": cinemeta_search,
+            "anilist": anilist_search, "web": web_search, "hongguo": hongguo_search,
+        }
+        tasks = []
+        for cat in cat_keys:
+            for src in CATEGORIES[cat].get("sources") or []:
+                fn = search_fns.get(src)
+                if fn:
+                    tasks.append((cat, src, fn))
+
+        try:
+            resolve_proxy()
+        except Exception:
+            pass
+        ex = concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(tasks)))
+        futures = {ex.submit(fn, kw, cat): (cat, src) for cat, src, fn in tasks}
+        done, not_done = concurrent.futures.wait(futures.keys(), timeout=10)
+        for fut in not_done:
+            fut.cancel()
+        ex.shutdown(wait=False)
+
+        items, errors = [], []
+        cat_rank = {k: idx for idx, k in enumerate(CATEGORIES.keys())}
+        q_norm = _norm_title(kw)
+
+        for fut in done:
+            cat, src = futures[fut]
+            cat_label = CATEGORIES.get(cat, {}).get("label", cat)
+            src_label = SOURCE_LABELS.get(src, src)
+            try:
+                raw_items = fut.result() or []
+            except HTTPError as e:
+                errors.append({"category": cat, "categoryLabel": cat_label, "source": src,
+                               "sourceLabel": src_label, "error": f"HTTP {e.code}"})
+                continue
+            except URLError as e:
+                hint = "（需检查代理）" if src in ("bangumi", "steam", "anilist") else ""
+                errors.append({"category": cat, "categoryLabel": cat_label, "source": src,
+                               "sourceLabel": src_label, "error": f"网络不可达{hint}：{e.reason}"})
+                continue
+            except Exception as e:
+                errors.append({"category": cat, "categoryLabel": cat_label, "source": src,
+                               "sourceLabel": src_label, "error": f"{type(e).__name__}: {e}"})
+                continue
+
+            for it in raw_items[:6]:
+                if not isinstance(it, dict) or not (it.get("title") or "").strip():
+                    continue
+                row = dict(it)
+                row["category"] = cat
+                row["categoryLabel"] = cat_label
+                row["source"] = src
+                row["sourceLabel"] = src_label
+                items.append(row)
+
+        for fut in not_done:
+            cat, src = futures[fut]
+            errors.append({
+                "category": cat,
+                "categoryLabel": CATEGORIES.get(cat, {}).get("label", cat),
+                "source": src,
+                "sourceLabel": SOURCE_LABELS.get(src, src),
+                "error": "响应超时",
+            })
+
+        def _score_row(it):
+            t_norm = _norm_title(it.get("title"))
+            sub_norm = _norm_title(it.get("subtitle"))
+            if q_norm and (t_norm == q_norm or sub_norm == q_norm):
+                tier = 0
+            elif q_norm and (t_norm.startswith(q_norm) or sub_norm.startswith(q_norm)):
+                tier = 1
+            elif q_norm and (q_norm in t_norm or q_norm in sub_norm):
+                tier = 2
+            else:
+                tier = 3
+            cover_pen = 0 if it.get("cover") and not it.get("coverMissing") else 1
+            src_list = CATEGORIES.get(it["category"], {}).get("sources") or []
+            src_idx = src_list.index(it["source"]) if it["source"] in src_list else 99
+            return (tier, cover_pen, cat_rank.get(it["category"], 99), src_idx)
+
+        items.sort(key=_score_row)
+        errors.sort(key=lambda e: (cat_rank.get(e["category"], 99), e["source"]))
+        return self.send_json({
+            "ok": True,
+            "keyword": kw,
+            "items": items,
+            "errors": errors,
+            "stats": {
+                "total": len(items),
+                "sourcesQueried": len(tasks),
+                "sourcesFailed": len(errors),
+                "timedOut": len(not_done),
+            },
+        })
 
     def handle_resolve(self, body):
         source = body.get("source")
@@ -4507,6 +5154,34 @@ class Handler(BaseHTTPRequestHandler):
                 links.append({"id": sid, "role": role, "required": True})
                 w["seriesLinks"] = links
                 w["updatedAt"] = now_iso()
+            for s in lib["series"]:
+                if s["id"] == sid and isinstance(s.get("memberOrder"), list):
+                    for wid in ids:
+                        if wid not in s["memberOrder"]:
+                            s["memberOrder"].append(wid)
+                    s["updatedAt"] = now_iso()
+            save_library(lib)
+            return self.send_series(lib, sid)
+
+    def handle_series_member_update(self, sid, wid, body):
+        role = body.get("role")
+        if role is not None and role not in SERIES_ROLES:
+            return self.send_json({"ok": False, "error": "角色类型不合法"}, 400)
+        with _lock:
+            lib = load_library()
+            if not any(s["id"] == sid for s in lib.get("series", [])):
+                return self.send_json({"ok": False, "error": "系列不存在"}, 404)
+            target_work = next((w for w in lib.get("works", []) if w["id"] == wid), None)
+            if not target_work:
+                return self.send_json({"ok": False, "error": "作品不存在"}, 404)
+            link = next((l for l in (target_work.get("seriesLinks") or []) if l.get("id") == sid), None)
+            if not link:
+                return self.send_json({"ok": False, "error": "该作品不属于此系列"}, 404)
+            if role is not None:
+                link["role"] = role
+            if "required" in body:
+                link["required"] = bool(body.get("required"))
+            target_work["updatedAt"] = now_iso()
             save_library(lib)
             return self.send_series(lib, sid)
 
@@ -4793,7 +5468,7 @@ class Handler(BaseHTTPRequestHandler):
             lib = load_library()
             if "work_detail_layout" in body:
                 layout = body["work_detail_layout"]
-                if layout not in ("card", "exhibit"):
+                if layout not in ("card", "exhibit", "feature"):
                     raise ValueError("作品详情样式无效")
                 lib["settings"]["work_detail_layout"] = layout
             if "home_hidden_work_ids" in body:
@@ -5060,12 +5735,13 @@ def serve_project(httpd, control):
         corrupt_error = f"{e.reason}：{e.detail}" if e.detail else e.reason
         log_event("startup", "load", "corrupt", corrupt_error, logging.ERROR)
     httpd.updater = update_release.Coordinator(httpd, BASE_DIR, VERSION, LIB_VERSION)
+    httpd.upscale = UpscaleJobs()
     httpd.instance = os.environ.get("PEA_UPDATE_INSTANCE") or uuid.uuid4().hex
     port = httpd.server_address[1]
     stop_id = uuid.uuid4().hex
     record = control / "service.json"
     request = control / f"stop-{stop_id}"
-    update_release.write_json(record, {"pid": os.getpid(), "port": port, "version": VERSION,
+    update_release.write_json(record, {"project": BASE_DIR, "pid": os.getpid(), "port": port, "version": VERSION,
                                        "instance": httpd.instance, "stop": stop_id})
     print("=" * 52)
     print("  娱乐档案 · 本地服务")
@@ -5099,6 +5775,7 @@ def serve_project(httpd, control):
         done.set()
         watcher.join()
         httpd.server_close()
+        httpd.upscale.stop(closing=True)
         request.unlink(missing_ok=True)
         record.unlink(missing_ok=True)
     return httpd.updater.ready
