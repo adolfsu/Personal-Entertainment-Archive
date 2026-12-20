@@ -1,14 +1,26 @@
+import io
 import json
 import tempfile
 import unittest
 import zipfile
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import update_release as updater
 
 
 class TestUpdateRelease(unittest.TestCase):
+    def test_health_checks_version_and_instance_with_optional_capabilities(self):
+        health = {"version": "1.10.0", "instance": "job", "upscale": True}
+        for reply, expected in ((health, True), ({**health, "instance": "other"}, False),
+                                ({**health, "version": "1.9.0"}, False), ({}, False), ([], False)):
+            with self.subTest(reply=reply), patch.object(updater, "build_opener") as opener, \
+                    patch.object(updater.time, "sleep"):
+                opener.return_value.open.return_value = io.BytesIO(json.dumps(reply).encode())
+                child = Mock()
+                child.poll.side_effect = [None, 1]
+                self.assertEqual(updater.wait_for_server(child, 1234, "1.10.0", "job"), expected)
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -35,6 +47,30 @@ class TestUpdateRelease(unittest.TestCase):
         self.assertEqual(updater.eligibility(release, "1.10.0", 2), "current")
         self.assertEqual(updater.eligibility(release, "1.8.0", 3), "incompatible")
         self.assertEqual(updater.eligibility(release, "0.8.0", 2), "incompatible")
+
+    def test_optional_backend_package_compiles_all_modules_and_excludes_cache(self):
+        modules = self.base / "archive_core"
+        modules.mkdir()
+        (modules / "schema.py").write_text("LIB_VERSION = 2", encoding="ascii")
+        output = self.base / "dist"
+        with self.assertRaisesRegex(updater.UpdateError, "模块入口"):
+            updater.build_package(self.base, output, 2)
+        (modules / "__init__.py").touch()
+        (modules / "__pycache__").mkdir()
+        (modules / "__pycache__/schema.pyc").write_bytes(b"cache")
+        updater.build_package(self.base, output, 2)
+        release = updater.read_json(output / updater.METADATA)
+        target = self.base / "unpacked"
+        updater.unpack_package(output / updater.PACKAGE, target, release)
+        self.assertEqual(sorted(p.name for p in (target / "archive_core").iterdir()), ["__init__.py", "schema.py"])
+        self.assertEqual((target / "archive_core/schema.py").read_bytes(), (modules / "schema.py").read_bytes())
+        for name in ("schema.py", "web/schema.py", "archive_core/sub/schema.py", "archive_core/notes.json"):
+            self.assertFalse(updater.allowed_file(name), name)
+        (modules / "schema.py").write_text("def broken(", encoding="ascii")
+        with self.assertRaises(SyntaxError):
+            updater.build_package(self.base, output, 2)
+        self.assertEqual(updater.digest_file(output / updater.PACKAGE), release["sha256"])
+        self.assertEqual(updater.read_json(output / updater.METADATA), release)
 
     def test_integrity_and_path_whitelist_checked_before_extraction(self):
         package = self.base / updater.PACKAGE
@@ -89,12 +125,138 @@ class TestUpdateRelease(unittest.TestCase):
         with patch.object(updater, "open_release", side_effect=not_found):
             self.assertIsNone(updater.fetch_release())
 
+    def test_state_replace_retries_transient_reader_conflict(self):
+        root = updater.state_dir(self.base)
+        root.mkdir()
+        updater.set_state(root, "job", "downloading", "校验中")
+        target = root / "state.json"
+        original = target.read_bytes()
+        replace = updater.os.replace
+        attempts = []
+
+        def busy_once(source, dest):
+            if dest == target:
+                self.assertEqual(target.read_bytes(), original)
+                attempts.append(updater.read_json(source))
+                if len(attempts) == 1:
+                    raise PermissionError(13, "正在读取")
+            return replace(source, dest)
+
+        with patch.object(updater.os, "replace", side_effect=busy_once), patch.object(updater.time, "sleep"):
+            updater.set_state(root, "job", "failed", "校验失败")
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(updater.update_state(root), attempts[-1])
+        self.assertEqual(attempts[-1]["phase"], "failed")
+        self.assertEqual(list(root.iterdir()), [target])
+
+    def test_failed_state_busy_keeps_checksum_error_and_allows_new_job(self):
+        server = Mock()
+        coordinator = updater.Coordinator(server, self.base, "1.9.0", 2)
+        root = updater.state_dir(self.base)
+        target = root / "state.json"
+        release = dict(version="1.10.0", archiveSchema=2, bytes=3, sha256="0" * 64)
+        replace = updater.os.replace
+        failures = []
+
+        def block_failed(source, dest):
+            if dest == target and updater.read_json(source)["phase"] == "failed":
+                failures.append(source)
+                raise PermissionError(13, "状态文件持续占用")
+            return replace(source, dest)
+
+        def start_and_wait():
+            job = coordinator.start(release, "1.9.0")
+            coordinator.worker.join(timeout=5)
+            self.assertFalse(coordinator.worker.is_alive())
+            self.assertIsNone(coordinator.ready)
+            return job
+
+        # 下载替身只提供损坏内容，仍由实际解包流程校验 SHA-256。
+        with patch.object(updater, "fetch_release", return_value=release), \
+                patch.object(updater, "download_package", side_effect=lambda _, path: path.write_bytes(b"bad")), \
+                patch.object(updater.subprocess, "Popen") as launch, patch.object(updater.time, "sleep"), \
+                patch.object(updater.threading, "excepthook") as uncaught:
+            with patch.object(updater.os, "replace", side_effect=block_failed):
+                first = start_and_wait()
+            uncaught.assert_not_called()
+            self.assertGreater(len(failures), 1)
+            self.assertTrue(all(not path.exists() for path in failures))
+            self.assertEqual(updater.update_state(root)["phase"], "downloading")
+            failed = coordinator.status()
+            self.assertEqual((failed["job"], failed["phase"]), (first, "failed"))
+            self.assertIn("SHA-256", failed["message"])
+            second = start_and_wait()
+            self.assertNotEqual(second, first)
+            current = coordinator.status()
+            self.assertEqual((current["job"], current["phase"]), (second, "failed"))
+            self.assertEqual(current, updater.update_state(root))
+            self.assertIn("SHA-256", current["message"])
+            uncaught.assert_not_called()
+            launch.assert_not_called()
+            server.shutdown.assert_not_called()
+
+    def test_initial_state_busy_rejects_install_before_worker(self):
+        coordinator = updater.Coordinator(Mock(), self.base, "1.9.0", 2)
+        release = dict(version="1.10.0", sha256="0" * 64)
+        with patch.object(updater.os, "replace", side_effect=PermissionError(13, "占用")), \
+                patch.object(updater.time, "sleep"), patch.object(updater.threading, "Thread") as worker:
+            with self.assertRaises(updater.UpdateError) as error:
+                coordinator.start(release, "1.9.0")
+            self.assertTrue(str(error.exception).strip())
+            worker.assert_not_called()
+        self.assertEqual(list(updater.state_dir(self.base).iterdir()), [])
+
+    def test_inactive_download_is_stale_but_installer_handoff_is_current(self):
+        root = updater.state_dir(self.base)
+        root.mkdir()
+        updater.set_state(root, "previous", "downloading", "旧下载")
+        coordinator = updater.Coordinator(Mock(), self.base, "1.9.0", 2)
+        stale = coordinator.status()
+        self.assertEqual((stale["job"], stale["phase"]), ("previous", "failed"))
+        self.assertEqual(updater.update_state(root)["phase"], "downloading")
+        for phase in ("restarting", "installed", "rolled-back"):
+            with self.subTest(phase=phase):
+                updater.set_state(root, "runner", phase, "安装器交接")
+                self.assertEqual(coordinator.status(), updater.update_state(root))
+
+    def test_interrupted_module_install_restores_every_moved_file(self):
+        work = self.base / ".pea-updates/fixture"
+        new = work / "new"
+        (new / "archive_core").mkdir(parents=True)
+        (new / "archive_core/__init__.py").touch()
+        (new / "VERSION").write_bytes(b"1.10.0")
+        (new / "server.py").write_bytes(b"# new")
+        (self.base / "archive_core").mkdir()
+        (self.base / "archive_core/__init__.py").write_bytes(b"# old")
+        (work / "stopped").touch()
+        updater.write_json(work / "job.json", {"old": "1.9.0", "new": "1.10.0", "port": 12345})
+        replace = updater.os.replace
+
+        def fail_move(source, target):
+            if source == new / "archive_core":
+                raise PermissionError("busy")
+            return replace(source, target)
+
+        with patch.object(updater.os, "replace", side_effect=fail_move), patch.object(updater, "start_program") as start:
+            updater.apply_update(work)
+        start.assert_called_once_with(self.base, work, "1.9.0", 12345, "fixture")
+        self.assertEqual(updater.update_state(work.parent)["phase"], "rolled-back")
+        self.assertEqual((self.base / "archive_core/__init__.py").read_bytes(), b"# old")
+        self.assertEqual((self.base / "server.py").read_bytes(), b"# old")
+        self.assertEqual((self.base / "VERSION").read_text().strip(), "1.9.0")
+        self.assertEqual((new / "server.py").read_bytes(), b"# new")
+
     def test_failed_start_restores_program_and_preserves_data(self):
         work = self.base / ".pea-updates/fixture"
         new = work / "new"
         (new / "web").mkdir(parents=True)
         (new / "web/index.html").write_text("new", encoding="ascii")
         (new / "VERSION").write_text("1.10.0\n", encoding="ascii")
+        modules = self.base / "archive_core"
+        modules.mkdir()
+        (modules / "old.py").write_bytes(b"# old")
+        (new / "archive_core").mkdir()
+        (new / "archive_core/schema.py").write_bytes(b"# new")
         (work / "stopped").touch()
         updater.write_json(work / "job.json", {"old": "1.9.0", "new": "1.10.0", "port": 12345})
         versions = []
@@ -102,14 +264,16 @@ class TestUpdateRelease(unittest.TestCase):
         def start(base, _work, version, port, _job):
             self.assertEqual(port, 12345)
             self.assertEqual((base / "VERSION").read_text().strip(), version)
-            versions.append(version)
+            versions.append((version, [p.name for p in modules.iterdir()]))
             if version == "1.10.0":
                 raise updater.UpdateError("test startup failure")
 
         with patch.object(updater, "start_program", side_effect=start):
             updater.apply_update(work)
-        self.assertEqual(versions, ["1.10.0", "1.9.0"])
+        self.assertEqual(versions, [("1.10.0", ["schema.py"]), ("1.9.0", ["old.py"])])
         self.assertEqual(updater.update_state(work.parent)["phase"], "rolled-back")
         self.assertEqual((self.base / "web/index.html").read_text(), "old")
+        self.assertEqual((modules / "old.py").read_bytes(), b"# old")
+        self.assertEqual((new / "archive_core/schema.py").read_bytes(), b"# new")
         for name in ("data", "backups", "runtime"):
             self.assertEqual((self.base / name / "keep").read_bytes(), name.encode())

@@ -54,8 +54,8 @@
       if (!running) return;
       activeId = null;
       loader.load({ immersiveBackgroundUrls: pool(series, works), coverUrl: series.coverUrl }, (img, kind) => {
-        if (img) visibleUrl = img.src;
-        if (kind === "dedicated") sharedUrl = img.src;
+        if (img) visibleUrl = img.getAttribute?.("src") || img.src;
+        if (kind === "dedicated") sharedUrl = visibleUrl;
         display(img, kind === "cover" ? "ambient" : kind);
       }, settings, {keepCurrent:true, startUrl:sharedUrl, fallbackCovers:works.filter(work => work.coverUrl).slice(0, 3).map(work => work.coverUrl), onExhausted:() => { visibleUrl = ""; display(null, "default"); }});
     }
@@ -70,7 +70,7 @@
         if (activeId === work.id) return;
         activeId = work.id;
         loader.load({immersiveBackgroundUrls:urls}, (img, kind) => {
-          if (img) { visibleUrl = img.src; display(img, kind); }
+          if (img) { visibleUrl = img.getAttribute?.("src") || img.src; display(img, kind); }
         }, settings, {keepCurrent:true, startUrl:urls.includes(visibleUrl) ? visibleUrl : "", onExhausted:shared});
       }, 300);
     }

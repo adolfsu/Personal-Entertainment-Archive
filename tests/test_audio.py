@@ -4,9 +4,11 @@ import hashlib
 import io
 import json
 import os
+import tempfile
 import zipfile
 import urllib.request
 import urllib.error
+from unittest.mock import patch
 import test_core as core
 
 MP3 = (b'\xff\xfb\x90\x64' + b'\x00' * 413) * 100
@@ -101,3 +103,18 @@ class TestAudio(core.ServerCase):
         status,data=core.http_json('POST','/api/import',{'mode':'replace','zip':base64.b64encode(buf.getvalue()).decode()})
         self.assertEqual(status,400,data)
         self.assertEqual(core.read_bytes(core.server.LIB_PATH),before)
+
+    def test_clear_archives_local_music_and_restores_binding_from_zip(self):
+        music = self.upload()
+        core.http_json('POST', '/api/works', {'title':'音乐作品', 'bgm':music})
+        with tempfile.TemporaryDirectory(dir=core.TMP) as folder, patch.object(core.server, 'SIBLING_BACKUP_DIR', folder):
+            status, result = core.http_json('POST', '/api/clear-data', {'confirm':'清空全部'})
+            self.assertEqual(status, 200, result)
+            self.assertEqual(result['cleared']['audio'], 1)
+            self.assertEqual(request('GET', music['src'])[0], 404)
+            raw = core.read_bytes(result['backup_path'])
+            status, result = core.http_json('POST', '/api/import', {'mode':'replace', 'zip':base64.b64encode(raw).decode()})
+            self.assertEqual(status, 200, result)
+            self.assertEqual(result['audio'], 1)
+            self.assertEqual(request('GET', music['src'])[1], MP3)
+            self.assertEqual(core.server.load_library()['works'][0]['bgm'], music)

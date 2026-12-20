@@ -138,7 +138,7 @@ const story = (text || '暂无简介。').split(/(?:\r\n?|\n)+/u)
   .map((paragraph, index) => p(paragraph, 'story-' + index));
 const d=(k,v)=>v?h('<div class="datum"><span>'+esc(k)+'</span><b>'+esc(v)+'</b></div>','field-'+k):null;
 const picstrip=(cls)=>w.coverUrl?h('<figure class="'+cls+'"><img src="'+esc(w.coverUrl)+'" alt="" data-im-poster><figcaption>封面局部</figcaption></figure>','detail-art'):null;
-const exps=records(w,true),notes=[];exps.forEach((e,i)=>{const k=e.id||[e.date,i].join('-');notes.push({...p(e.content||'记录状态更新','rec-'+k,'record-body'),dated:fmtDate(e.date),state:status(e)});(e.imageUrls||[]).forEach((u,j)=>notes.push(h('<img class="note-photo" alt="经历配图" src="'+esc(u)+'">','photo-'+k+'-'+j)))});
+const exps=records(w,true),notes=[];exps.forEach((e,i)=>{const k=e.id||[e.date,i].join('-');notes.push({...p(e.content||'记录状态更新','rec-'+k,'record-body'),dated:fmtDate(e.date),state:status(e)});(e.imageUrls||[]).forEach((u,j)=>notes.push(h('<img class="note-photo" loading="lazy" decoding="async" alt="经历配图" src="'+esc(u)+'">','photo-'+k+'-'+j)))});
 if(!exps.length)notes.push(p('还没有阅读经历。','empty'));
 notes.push(h('<div class="paper-actions">'+(rating(w)?'<span class="paper-score"><small>个人评分 </small>'+rating(w)+'<small> / 10</small></span>':'<span></span>')+textBtn('Plus','记经历','add','note-add')+'</div>','add-note'));
 const noteSection=s('notes',m?'卷末手记':'阅读手记','PERSONAL JOURNAL',notes);
@@ -499,7 +499,7 @@ function commentAnchor(){
 function paintComments(c){
   const entries=records(cur,true).reverse();
   c.count.textContent=String(entries.length);
-  c.list.innerHTML=entries.length?entries.map(e=>'<li class="comment-row"><span class="comment-avatar" aria-hidden="true">'+ico('UserRound')+'</span><div class="comment-body"><div class="comment-author">我</div><p>'+esc(e.content||'记录状态更新')+'</p>'+(e.imageUrls||[]).map(x=>'<img class="comment-photo" src="'+esc(x)+'" alt="经历配图">').join('')+'<div class="comment-meta"><time datetime="'+esc(e.date)+'">'+esc(fmtDate(e.date))+'</time>'+(status(e)?'<span>'+esc(status(e))+'</span>':'')+'</div></div></li>').join(''):'<li class="comments-empty">'+ico('MessageCircle')+'<span>还没有评论</span></li>';
+  c.list.innerHTML=entries.length?entries.map(e=>'<li class="comment-row"><span class="comment-avatar" aria-hidden="true">'+ico('UserRound')+'</span><div class="comment-body"><div class="comment-author">我</div><p>'+esc(e.content||'记录状态更新')+'</p>'+(e.imageUrls||[]).map(x=>'<img class="comment-photo" loading="lazy" decoding="async" src="'+esc(x)+'" alt="经历配图">').join('')+'<div class="comment-meta"><time datetime="'+esc(e.date)+'">'+esc(fmtDate(e.date))+'</time>'+(status(e)?'<span>'+esc(status(e))+'</span>':'')+'</div></div></li>').join(''):'<li class="comments-empty">'+ico('MessageCircle')+'<span>还没有评论</span></li>';
 }
 function openFilmComments(anchor){
   const d=drama;if(!d||d.comments)return;
@@ -572,7 +572,7 @@ function closeFilmComments(instant=false,refocus=true){
     ? '<img draggable="false" class="' + cls + '" src="' + esc(w.coverUrl) + '" alt="' + esc(alt) + '" data-im-poster>'
     : '<span class="fallback-art ' + cls + '">' + esc(w.title) + '</span>';
   const noteRow = e => '<div class="journal-row"><time>' + esc(fmtDate(e.date)) + '</time><small>' + esc(status(e)) + '</small><p>' +
-    esc(e.content || '记录状态更新') + '</p>' + (e.imageUrls || []).map(url => '<img src="' + esc(url) + '" alt="经历配图" loading="lazy">').join('') + '</div>';
+    esc(e.content || '记录状态更新') + '</p>' + (e.imageUrls || []).map(url => '<img src="' + esc(url) + '" alt="经历配图" loading="lazy" decoding="async">').join('') + '</div>';
 
   function wordCount(value) {
     const match = value.replace(/[,，\s]/g, '').match(/(\d+(?:\.\d+)?)\s*(万|亿)?/);

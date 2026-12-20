@@ -152,6 +152,7 @@ html[data-ui-scale]:not([data-ui-scale="100"]) .toast{max-width:min(520px,calc(1
 .collection-timeline-entry::after{width:7px;height:7px;border-radius:50%;background:var(--collection-gold)}
 .collection-timeline-entry:last-child::before,.collection-timeline-entry:has(+.collection-month)::before{display:none}
 .collection-timeline-entry time{padding-top:3px;color:var(--lenso-label-secondary);font-size:11px;font-variant-numeric:tabular-nums}
+.collection-timeline-entry [data-edit-record]{display:block;margin-top:4px;font-size:12px}
 .collection-journey-record{align-items:start;gap:14px}
 .collection-journey-record>span:last-child{min-width:0}
 .collection-journey-record b{display:block;margin:3px 0 4px;font-size:14px}
@@ -171,6 +172,20 @@ html[data-ui-scale]:not([data-ui-scale="100"]) .toast{max-width:min(520px,calc(1
 .collection-bars{display:grid;gap:6px}
 .collection-bar-row{display:grid;grid-template-columns:62px minmax(0,1fr) 29px;align-items:center;gap:6px;font-size:11px;color:var(--lenso-label-secondary)}
 .collection-bar-row>b{text-align:right}
+.collection-review{margin-bottom:16px;border-top:2px solid var(--collection-gold)}
+.collection-review header,.collection-review footer{display:flex;align-items:center;flex-wrap:wrap;gap:8px 16px}
+.collection-review header>div{margin-right:auto}
+.collection-review h2{margin-bottom:0;font-size:21px}
+.collection-review label{display:grid;gap:3px;min-width:0;color:var(--lenso-label-secondary);font-size:11px}
+.collection-review .mini{width:100%;min-width:0;height:32px}
+.collection-review dl{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:12px;margin:14px 0;padding:12px 0;border-block:1px solid var(--lenso-separator)}
+.collection-review dt,.collection-review footer p{font-size:12px;color:var(--lenso-label-secondary);line-height:1.55}
+.collection-review dd{margin:3px 0 0;font:27px/1.2 Georgia,serif;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.collection-review footer p{margin:0 auto 0 0}
+.collection-review .collection-link:disabled{color:var(--lenso-label-tertiary);text-decoration:none;cursor:default}
+@container (max-width:700px){.collection-review dl{grid-template-columns:repeat(3,minmax(0,1fr))}}
+@container (max-width:430px){.collection-review header>div{flex-basis:100%}.collection-review label{flex:1}}
+@container (max-width:330px){.collection-review dl{grid-template-columns:repeat(2,minmax(0,1fr))}}
 .collection-discovery{margin-top:8px}
 .collection-discovery p{margin:5px 0 0;color:var(--lenso-label-secondary)}
 

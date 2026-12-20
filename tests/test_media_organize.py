@@ -56,6 +56,9 @@ class TestMediaOrganize(core.ServerCase):
         status, exported = core.http("GET", "/api/export?covers=1")
         self.assertEqual(status, 200)
         with zipfile.ZipFile(io.BytesIO(exported)) as archive:
+            self.assertEqual(archive.getinfo("library.json").compress_type, zipfile.ZIP_DEFLATED)
+            for key in ("covers/" + background_name, "audio/" + audio_name):
+                self.assertEqual(archive.getinfo(key).compress_type, zipfile.ZIP_STORED)
             self.assertEqual(archive.read("covers/" + background_name), b"background")
             self.assertEqual(archive.read("audio/" + audio_name), MP3)
         Path(server.AUDIO_DIR, "shared", audio_name).unlink()
@@ -70,6 +73,65 @@ class TestMediaOrganize(core.ServerCase):
         })
         self.assertEqual(status, 200, result)
         self.assertEqual(core.http("GET", "/covers/" + cover_name), (200, b"cover"))
+
+    def test_text_edits_skip_relocation_and_shared_files_follow_membership(self):
+        server = core.server
+        server.ensure_dirs()
+        for name in ("book.jpg", "series.jpg", "other.jpg"):
+            Path(server.COVER_DIR, name).write_bytes(b"image")
+        lib = server.default_library()
+        lib["works"] = [dict(core.sample_work("w"), cover="covers/book.jpg", seriesLinks=[{"id":"s"}]),
+                        dict(core.sample_work("other"), cover="covers/other.jpg")]
+        lib["series"] = [{"id":"s", "name":"test", "cover":"covers/series.jpg"}]
+        server.write_library(lib)
+        self.organize()
+        with patch.object(server, "media_relocation_plan", wraps=server.media_relocation_plan) as plan:
+            for method, path, data in [
+                ("POST", "/api/works/w/rating", {"score":9}),
+                ("POST", "/api/works/w/experience", {"content":"text"}),
+                ("POST", "/api/series/s/rating", {"score":8}),
+                ("PATCH", "/api/works/w", {"title":"edited"}),
+                ("PATCH", "/api/series/s", {"summary":"summary"}),
+                ("POST", "/api/settings", {"backup_keep":20}),
+            ]:
+                status, result = core.http_json(method, path, data)
+                self.assertEqual(status, 200, result)
+                self.assertTrue(result["ok"], result)
+            plan.assert_not_called()
+        with patch.object(server, "find_media", wraps=server.find_media) as find:
+            status, result = core.http_json("PATCH", "/api/works/w", {"category":"movie"})
+            self.assertEqual(status, 200, result)
+            self.assertEqual({call.args[1] for call in find.call_args_list}, {"book.jpg", "series.jpg"})
+        self.assertTrue(Path(server.COVER_DIR, "movie", "series.jpg").exists())
+        self.assertEqual(core.http_json("POST", "/api/series/s/members", {"workIds":["other"]})[0], 200)
+        self.assertTrue(Path(server.COVER_DIR, "shared", "series.jpg").exists())
+        self.assertEqual(core.http_json("DELETE", "/api/works/w")[0], 200)
+        self.assertTrue(Path(server.COVER_DIR, "book", "series.jpg").exists())
+
+    def test_binary_zip_upload_modes_and_late_crc_error(self):
+        server = core.server
+        lib = server.default_library()
+        lib["works"] = [core.sample_work("original")]
+        server.write_library(lib)
+        before = Path(server.LIB_PATH).read_bytes()
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as archive:
+            archive.writestr("old/library.json", json.dumps({"works":[core.sample_work("incoming")]}))
+            archive.writestr("old/covers/one.jpg", b"x" * (server.ZIP_CHUNK_SIZE + 1))
+            archive.writestr("old/covers/two.jpg", b"second-image")
+        headers = {"Content-Type":"application/zip", "X-Import-Mode":"merge"}
+        raw = buf.getvalue()
+        for invalid in (raw[:-20], raw.replace(b"second-image", b"broken-image")):
+            status, result, _ = request("POST", "/api/import", invalid, headers)
+            self.assertEqual(status, 400, result)
+            self.assertEqual(Path(server.LIB_PATH).read_bytes(), before)
+            self.assertEqual(list(Path(server.COVER_DIR).iterdir()), [])
+        for mode, count, covers in [("merge", 2, 2), ("replace", 1, 0)]:
+            headers["X-Import-Mode"] = mode
+            status, result, _ = request("POST", "/api/import", raw, headers)
+            self.assertEqual(status, 200, result)
+            self.assertEqual(json.loads(result), {"ok":True, "count":count, "covers":covers, "audio":0})
+        self.assertEqual(server.load_library()["works"][0]["id"], "incoming")
 
     def test_future_binding_and_cleanup_keep_snapshot_only_files(self):
         server = core.server

@@ -11,6 +11,8 @@ import threading
 import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from browser_support import isolated_providers
+
 ROOT = Path(__file__).resolve().parent.parent
 
 
@@ -32,7 +34,7 @@ def scene_png(top, sun):
             + chunk(b'IDAT',zlib.compress(b''.join(rows))) + chunk(b'IEND',b''))
 
 
-with tempfile.TemporaryDirectory(prefix='grdag-background-editor-') as folder:
+with tempfile.TemporaryDirectory(prefix='grdag-background-editor-') as folder, isolated_providers():
     base = Path(folder)
     os.environ['GRDAG_BASE_DIR'] = folder
     os.environ['GRDAG_SKIP_PROXY_DETECT'] = '1'

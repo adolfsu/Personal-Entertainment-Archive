@@ -5,8 +5,10 @@ import shutil
 import sys
 import tempfile
 
+from browser_support import isolated_providers, serve
+
 ROOT = Path(__file__).resolve().parent.parent
-with tempfile.TemporaryDirectory(prefix='grdag-series-ui-') as temporary:
+with tempfile.TemporaryDirectory(prefix='grdag-series-ui-') as temporary, isolated_providers():
     base = Path(temporary)
     os.environ['GRDAG_BASE_DIR'] = temporary
     os.environ['GRDAG_SKIP_PROXY_DETECT'] = '1'
@@ -41,6 +43,7 @@ with tempfile.TemporaryDirectory(prefix='grdag-series-ui-') as temporary:
         work = server.normalize_work({'title':title, 'category':categories[i % 5] if i < 12 else ('book' if i != 13 else 'manga'), 'year':str(2010 + i), 'cover':'covers/' + poster,
             'summary':'一段有关远方、记忆与归途的旅程。', 'immersiveBackgroundUrls':urls[:2] if i == 0 else urls[2:] if i == 1 else [origin + '/static/missing.svg'] if sid == 'broken' else []})
         work['id'] = 'work-%s' % i
+        work['createdAt'] = f'2026-11-{20-i:02d}T12:00:00'
         work['seriesLinks'] = [{'id':sid,'role':'main'}]
         if i % 3 == 0:
             work['rating'] = 8.5
@@ -49,9 +52,4 @@ with tempfile.TemporaryDirectory(prefix='grdag-series-ui-') as temporary:
     lib['series'][-1]['cover'] = 'covers/missing.jpg'
     server.write_library(lib)
     print(origin + '/static/series-browser.html', flush=True)
-    try:
-        httpd.serve_forever()
-    except KeyboardInterrupt:
-        pass
-    finally:
-        httpd.server_close()
+    serve(httpd)

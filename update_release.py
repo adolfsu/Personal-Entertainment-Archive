@@ -14,6 +14,7 @@ import tempfile
 import threading
 import time
 import zipfile
+from contextlib import suppress
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
@@ -31,7 +32,10 @@ MAX_CONTENT = 64 * 1024 * 1024
 REQUIRED = ("server.py", "update_release.py", "VERSION", "web")
 DOCS = ("启动.bat", "README.md", "使用说明.md", "CHANGELOG.md", "发布说明.md")
 DESKTOP = ("desktop.ps1", "启动命令行.bat")
-MANAGED = REQUIRED + DOCS + DESKTOP
+# v1.21.0 先发布更新器，后续版本再随包提供独立的后端模块目录。
+MODULE_DIR = "archive_core"
+MODULE_FILE = re.compile(rf"{MODULE_DIR}/[a-z_][a-z0-9_]*[.]py")
+MANAGED = REQUIRED + DOCS + DESKTOP + (MODULE_DIR,)
 WEB_FILE = re.compile(r"web/(?:[a-zA-Z0-9_-]+/)*[a-zA-Z0-9_.-]+\.(?:js|css|html|json|svg|png|webp|jpg|ico|woff2)")
 GITHUB_HOSTS = frozenset({"github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com"})
 CNB_HOSTS = frozenset({"cnb.cool", "asset.cnb.cool", "api.cnb.cool"})
@@ -138,7 +142,7 @@ def eligibility(release, current, schema):
 def allowed_file(name):
     if name in ("server.py", "update_release.py", "VERSION", *DOCS, *DESKTOP):
         return True
-    if not WEB_FILE.fullmatch(name):
+    if not WEB_FILE.fullmatch(name) and not MODULE_FILE.fullmatch(name):
         return False
     return all(not part.startswith(".") and part.split(".")[0].lower() not in
                {"con", "prn", "aux", "nul", *(f"com{i}" for i in range(1, 10)), *(f"lpt{i}" for i in range(1, 10))}
@@ -185,6 +189,9 @@ def unpack_package(package, target, release):
             seen.add(name.casefold())
         if not {"server.py", "update_release.py", "version", "web/index.html", METADATA} <= seen:
             raise UpdateError("更新包缺少必要的程序文件")
+        modules = [name for name in seen if MODULE_FILE.fullmatch(name)]
+        if modules and f"{MODULE_DIR}/__init__.py" not in modules:
+            raise UpdateError("更新包缺少后端模块入口")
         if bundle.getinfo(METADATA).file_size > MAX_JSON:
             raise UpdateError("包内发布清单太大")
         detail = json.loads(bundle.read(METADATA))
@@ -199,7 +206,7 @@ def unpack_package(package, target, release):
                 shutil.copyfileobj(source, output)
     if (target / "VERSION").read_text(encoding="utf-8-sig").strip() != release["version"]:
         raise UpdateError("更新包里的 VERSION 与发布版本不一致")
-    for name in ("server.py", "update_release.py"):
+    for name in ("server.py", "update_release.py", *sorted(modules)):
         compile((target / name).read_bytes(), name, "exec")
 
 
@@ -227,14 +234,37 @@ def state_dir(base):
 
 def update_state(directory):
     try:
-        return read_json(directory / "state.json")
+        state = read_json(directory / "state.json")
+        return state if isinstance(state, dict) else {}
     except (OSError, ValueError):
         return {}
 
 
+def state_record(job, phase, message):
+    return {"job": job, "phase": phase, "message": message, "updatedAt": int(time.time())}
+
+
 def set_state(directory, job, phase, message):
-    write_json(directory / "state.json", {"job": job, "phase": phase, "message": message,
-                                          "updatedAt": int(time.time())})
+    path = directory / "state.json"
+    output = tempfile.NamedTemporaryFile(mode="w", dir=directory, prefix="state.", suffix=".tmp",
+                                         encoding="utf-8", delete=False)
+    tmp = Path(output.name)
+    try:
+        with output:
+            json.dump(state_record(job, phase, message), output, ensure_ascii=False, indent=2)
+            output.write("\n")
+        # Windows 上其他进程短暂读取状态时可能阻止替换。只重试这一步，始终保留完整的旧状态。
+        for delay in (0.02, 0.05, 0.1, 0.2):
+            try:
+                os.replace(tmp, path)
+                return
+            except PermissionError:
+                time.sleep(delay)
+        os.replace(tmp, path)
+    except Exception:
+        with suppress(OSError):
+            tmp.unlink()
+        raise
 
 
 def restart_in_progress(base):
@@ -258,11 +288,38 @@ class Coordinator:
         self.lock = threading.Lock()
         self.ready = None
         self.stopping = False
+        self.worker = None
+        self.unsaved_failure = None
+
+    def status(self):
+        with self.lock:
+            state = update_state(state_dir(self.base))
+            failed = self.unsaved_failure
+            # 仅补偿本进程未能写回的失败，不能遮住后续任务或安装器写入的结果。
+            if failed and (not state or (state.get("job") == failed["job"] and
+                                         state.get("phase") in ("downloading", "restarting"))):
+                return dict(failed)
+            # 下载只能由本服务的线程执行。重启阶段则由独立安装器继续更新状态。
+            if state.get("phase") == "downloading" and not (self.worker and self.worker.is_alive()):
+                return {**state, "phase": "failed", "message": "上次更新未完成，请重新检查更新"}
+            return state
+
+    def _publish(self, root, job, phase, message):
+        # 调用方持有 self.lock，与本服务的状态轮询互斥。
+        try:
+            if phase == "downloading":
+                root.mkdir(exist_ok=True)
+            set_state(root, job, phase, message)
+        except OSError as exc:
+            if phase != "failed":
+                raise UpdateError("无法写入更新状态，未替换程序文件，请稍后重试") from exc
+            self.unsaved_failure = state_record(job, phase, message)
+        else:
+            self.unsaved_failure = None
 
     def begin_stop(self):
         with self.lock:
-            worker = getattr(self, "worker", None)
-            if self.ready or self.stopping or (worker and worker.is_alive()):
+            if self.ready or self.stopping or (self.worker and self.worker.is_alive()):
                 return False
             self.stopping = True
             return True
@@ -283,16 +340,15 @@ class Coordinator:
         with self.lock:
             if self.stopping:
                 raise UpdateError("正在停止服务")
-            if self.ready is not None or (getattr(self, "worker", None) and self.worker.is_alive()):
+            if self.ready is not None or (self.worker and self.worker.is_alive()):
                 raise UpdateError("已有更新正在处理")
             if disk_version != self.version:
                 raise UpdateError("请先重启到磁盘版本")
             version_key(expected.get("version"))
             if not re.fullmatch(r"[a-f0-9]{64}", str(expected.get("sha256", ""))):
                 raise UpdateError("请重新检查更新")
-            root.mkdir(exist_ok=True)
             job = secrets.token_hex(8)
-            set_state(root, job, "downloading", "正在下载并校验更新包…")
+            self._publish(root, job, "downloading", "正在下载并校验更新包…")
             self.worker = threading.Thread(target=self.prepare, args=(root, job, expected), daemon=True)
             self.worker.start()
         return job
@@ -313,14 +369,16 @@ class Coordinator:
             shutil.copyfile(__file__, runner)
             write_json(work / "job.json", {"old": self.version, "new": release["version"],
                                            "port": self.server.server_address[1]})
-            set_state(root, job, "restarting", "更新包已验证，正在重启…")
+            with self.lock:
+                self._publish(root, job, "restarting", "更新包已验证，正在重启…")
             with (work / "update.log").open("ab") as log:
                 subprocess.Popen([sys.executable, "-B", str(runner), "apply"], cwd=self.base,
                                  stdin=subprocess.DEVNULL, stdout=log, stderr=log, **launch_options())
             self.ready = work / "stopped"
         except Exception as exc:
             message = str(exc) if isinstance(exc, UpdateError) else "下载或校验失败，未替换程序文件"
-            set_state(root, job, "failed", message)
+            with self.lock:
+                self._publish(root, job, "failed", message)
             return
         self.server.shutdown()
 
@@ -332,7 +390,9 @@ def wait_for_server(child, port, version, identity):
     while child.poll() is None and time.monotonic() < deadline:
         try:
             with opener.open(url, timeout=1) as response:
-                if json.load(response) == {"version": version, "instance": identity}:
+                health = json.load(response)
+                if (isinstance(health, dict) and health.get("version") == version
+                        and health.get("instance") == identity):
                     return True
         except (OSError, ValueError):
             pass
@@ -411,6 +471,11 @@ def build_package(base, out, schema):
     package = out / PACKAGE
     files = [base / name for name in (*REQUIRED, *DOCS) if name != "web"]
     files.extend(base / name for name in DESKTOP if (base / name).is_file())
+    modules = base / MODULE_DIR
+    if modules.exists():
+        if linked(modules) or not modules.is_dir():
+            raise UpdateError(f"{MODULE_DIR} 必须是独立的程序目录")
+        files.extend(sorted(modules.rglob("*.py")))
     if linked(base / "web"):
         raise UpdateError("web 目录不能是链接")
     files.extend(sorted(path for path in (base / "web").rglob("*") if path.is_file()

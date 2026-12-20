@@ -83,6 +83,18 @@ function Read-Record {
     if (Test-Path -LiteralPath $file) { Get-Content -LiteralPath $file -Raw -Encoding UTF8 | ConvertFrom-Json }
 }
 
+function Copy-ServerFiles($from, $to) {
+    foreach ($name in @('server.py', 'update_release.py', 'VERSION', 'web')) {
+        Copy-Item -LiteralPath (Join-Path $from $name) -Destination $to -Recurse -Force
+    }
+    $modules = Join-Path $from 'archive_core'
+    if (Test-Path -LiteralPath $modules -PathType Container) {
+        $target = Join-Path $to 'archive_core'
+        $null = New-Item -ItemType Directory -Path $target -Force
+        Get-ChildItem -LiteralPath $modules -File -Filter '*.py' | Copy-Item -Destination $target -Force
+    }
+}
+
 function Start-ExternalService($folder) {
     $portFinder = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
     $portFinder.Start()
@@ -98,14 +110,17 @@ function Start-ExternalService($folder) {
 }
 
 $saved = @{}
-foreach ($name in @('GRDAG_NO_BROWSER', 'GRDAG_BASE_DIR', 'GRDAG_PORT', 'PEA_UPDATE_INSTANCE')) {
+foreach ($name in @('GRDAG_NO_BROWSER', 'GRDAG_BASE_DIR', 'GRDAG_PORT', 'PEA_UPDATE_INSTANCE',
+                    'PEA_TMDB_READ_TOKEN', 'PEA_PROVIDER_CONFIG_DIR')) {
     $saved[$name] = [Environment]::GetEnvironmentVariable($name)
     [Environment]::SetEnvironmentVariable($name, $null)
 }
 $env:GRDAG_NO_BROWSER = '1'
+$env:PEA_PROVIDER_CONFIG_DIR = Join-Path $temp 'config'
 try {
     $null = New-Item $project -ItemType Directory -Force
-    foreach ($name in @('娱乐档案.exe', 'desktop.ps1', 'web', 'server.py', 'update_release.py', 'VERSION')) {
+    Copy-ServerFiles $source $project
+    foreach ($name in @('娱乐档案.exe', 'desktop.ps1')) {
         Copy-Item -LiteralPath (Join-Path $source $name) -Destination $project -Recurse
     }
     $app = Open-Console
@@ -196,9 +211,7 @@ try {
     'PASS  stale record, unrelated PID survives'
 
     $null = New-Item $other -ItemType Directory -Force
-    foreach ($name in @('server.py', 'update_release.py', 'VERSION', 'web')) {
-        Copy-Item -LiteralPath (Join-Path $project $name) -Destination $other -Recurse -Force
-    }
+    Copy-ServerFiles $project $other
     $external = Start-ExternalService $other
     $otherControl = Join-Path $other '.pea-control'
     $foreignRecord = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $otherControl 'service.json') | ConvertFrom-Json
@@ -239,9 +252,7 @@ try {
     if ($LegacySource) {
         foreach ($folder in @($project, $other)) {
             $null = New-Item $folder -ItemType Directory -Force
-            foreach ($name in @('server.py', 'update_release.py', 'VERSION', 'web')) {
-                Copy-Item -LiteralPath (Join-Path $LegacySource $name) -Destination $folder -Recurse -Force
-            }
+            Copy-ServerFiles $LegacySource $folder
         }
         $foreign = Start-ExternalService $other
         $legacy = Start-ExternalService $project

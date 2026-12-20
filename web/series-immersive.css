@@ -75,7 +75,6 @@ html[data-mode="light"] .immersive-layer[data-view="series"]:not([data-backgroun
 html[data-mode="light"] .immersive-layer[data-view="series"]:not([data-background="dedicated"]) .im-return,
 html[data-mode="light"] .immersive-layer[data-view="series"]:not([data-background="dedicated"]) .im-surfaces{background:rgba(255,255,255,.5);border-color:var(--im-border)}
 html[data-mode="light"] .immersive-layer[data-view="series"]:not([data-background="dedicated"]) .im-surfaces .im-button[aria-pressed="true"]{background:rgba(45,60,75,.13);color:var(--im-text)}
-html[data-mode="light"] .immersive-layer[data-view="series"]:not([data-background="dedicated"]) .im-details-corner{color:var(--im-text);background:rgba(255,255,255,.7);border-color:var(--im-border);opacity:.8}
 html[data-mode="light"] .immersive-layer[data-view="series"]:not([data-background="dedicated"]) .im-brightness{color:var(--im-text);background:rgba(255,255,255,.5);border-color:var(--im-border)}
 html[data-mode="light"] .immersive-layer[data-view="series"]:not([data-background="dedicated"]) .im-brightness[aria-pressed="true"]{color:#73501b;border-color:rgba(115,80,27,.4)}
 html[data-mode="light"] .immersive-layer[data-view="series"][data-background-tone="bright"]:not([data-background="dedicated"]) .im-shade{background:linear-gradient(90deg,rgba(250,248,242,.58),transparent 80%),linear-gradient(0deg,rgba(250,248,242,.45),transparent)}

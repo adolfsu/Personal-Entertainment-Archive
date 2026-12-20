@@ -5,8 +5,10 @@ import shutil
 import sys
 import tempfile
 
+from browser_support import isolated_providers, serve
+
 ROOT = Path(__file__).resolve().parent.parent
-with tempfile.TemporaryDirectory(prefix='grdag-background-ui-') as temporary:
+with tempfile.TemporaryDirectory(prefix='grdag-background-ui-') as temporary, isolated_providers():
     base = Path(temporary)
     os.environ['GRDAG_BASE_DIR'] = temporary
     os.environ['GRDAG_SKIP_PROXY_DETECT'] = '1'
@@ -40,9 +42,4 @@ with tempfile.TemporaryDirectory(prefix='grdag-background-ui-') as temporary:
         lib['works'].append(work)
     server.write_library(lib)
     print(origin + '/static/backgrounds-browser.html', flush=True)
-    try:
-        httpd.serve_forever()
-    except KeyboardInterrupt:
-        pass
-    finally:
-        httpd.server_close()
+    serve(httpd)

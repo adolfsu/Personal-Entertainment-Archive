@@ -5,9 +5,11 @@ import shutil
 import sys
 import tempfile
 
+from browser_support import isolated_providers, serve
+
 ROOT = Path(__file__).resolve().parent.parent
 
-with tempfile.TemporaryDirectory(prefix='grdag-phase2-ui-') as temporary:
+with tempfile.TemporaryDirectory(prefix='grdag-phase2-ui-') as temporary, isolated_providers():
     base = Path(temporary)
     os.environ['GRDAG_BASE_DIR'] = temporary
     os.environ['GRDAG_SKIP_PROXY_DETECT'] = '1'
@@ -53,9 +55,4 @@ with tempfile.TemporaryDirectory(prefix='grdag-phase2-ui-') as temporary:
     url = 'http://127.0.0.1:'+str(httpd.server_port)
     print(url+'/static/phase2-browser.html', flush=True)
     print('Preview: '+url, flush=True)
-    try:
-        httpd.serve_forever()
-    except KeyboardInterrupt:
-        pass
-    finally:
-        httpd.server_close()
+    serve(httpd)

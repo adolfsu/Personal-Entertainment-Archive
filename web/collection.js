@@ -2,8 +2,15 @@
 (() => {
   const headings = { home: "正在进行", archive: "作品库", series: "系列宇宙", journey: "我的历程", insights: "档案洞察" };
   const colors = { anime: "#cdb37d", manga: "#a58c65", game: "#409cff", novel: "#30b85b", book: "#ff9f0a", movie: "#89a7c4", shortdrama: "#b38bbf" };
-  const dateOnly = value => /^\d{4}-\d{2}-\d{2}/.test(value || "") ? value.slice(0, 10) : "";
-  const state = { seriesFilter: "all", journeyType: "experience", year: "all", category: "all" };
+  // 旧评分可带时间和时区。以记录里的日历日期为准，缺失或无效日期留在未注明日期的历程中。
+  const monthDays = [0,31,28,31,30,31,30,31,31,30,31,30,31];
+  function dateOnly(value) {
+    if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}(?:[T ]|$)/.test(value)) return "";
+    const year = Number(value.slice(0, 4)), month = Number(value.slice(5, 7)), day = Number(value.slice(8, 10));
+    const leapDay = month === 2 && year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+    return year && day && day <= (leapDay ? 29 : monthDays[month]) ? value.slice(0, 10) : "";
+  }
+  const state = { seriesFilter: "all", journeyType: "experience", year: "all", category: "all", reviewYear: "", reviewCategory: "all" };
   const image = (url, eager = false) => url ? `<img src="${esc(url)}" alt="" loading="${eager ? "eager" : "lazy"}" decoding="async" data-collection-image>` : "";
   const empty = message => `<p class="collection-empty">${esc(message)}</p>`;
   const progress = work => (work.userFields || []).filter(field => /^(进度|阅读进度|观看进度|游玩进度|当前进度|当前集数|当前章节|完成进度|已读章节|已看集数)$/.test(field.key || "") && field.value).slice(0, 2).map(field => `${field.key}：${field.value}`).join(" · ");
@@ -19,13 +26,14 @@
     const experiences = [], ratings = [];
     for (const work of works) {
       (work.experiences || []).forEach((record, index) => experiences.push({
-        work, date: dateOnly(record.date), order: record.createdAt || "", index,
+        work, recordId: record.id, date: dateOnly(record.date), order: String(record.createdAt || ""), index,
         status: record.status, text: record.content,
       }));
       (work.ratingHistory || []).forEach((record, index) => {
-        const recordedAt = record.at || record.date || "";
         if (record.score != null && record.score !== "" && Number.isFinite(Number(record.score))) {
-          ratings.push({ work, date: dateOnly(recordedAt), order: recordedAt, index, score: Number(record.score), text: record.reason });
+          const recordedDay = dateOnly(record.at);
+          const date = recordedDay || dateOnly(record.date);
+          ratings.push({ work, date, order: recordedDay ? record.at : date, index, score: Number(record.score), text: record.reason });
         }
       });
     }
@@ -107,10 +115,18 @@
       <p class="collection-caption">${items.length} 个系列</p>${items.length ? `<div class="collection-series-grid">${items.map(item => `<button class="collection-series-tile" data-collection-series="${esc(item.id)}">${seriesArt(item)}<h2>${esc(item.name)}</h2><p>${item.memberCount ?? item.members?.length ?? 0} 部成员${item.catMix?.length ? " · " + esc(item.catMix.map(cat => cat.label).join(" / ")) : ""} · 已完成 ${item.completedCount || 0} 部</p></button>`).join("")}</div>` : empty("暂无符合条件的系列。")}`;
   }
 
+  function recordYears(experiences, ratings) {
+    const years = new Set();
+    for (const list of [experiences, ratings]) {
+      for (const row of list) if (row.date) years.add(row.date.slice(0, 4));
+    }
+    return [...years].sort().reverse();
+  }
+
   function journey() {
     const out = el("#journeyCollection");
     const { experiences, ratings } = collect(S.works);
-    const years = [...new Set([...experiences, ...ratings].map(row => row.date.slice(0, 4)).filter(Boolean))].sort().reverse();
+    const years = recordYears(experiences, ratings);
     if (!years.includes(state.year)) state.year = "all";
     const isExperience = state.journeyType === "experience";
     const records = (isExperience ? experiences : ratings).filter(row => (state.year === "all" || row.date.startsWith(state.year)) && (state.category === "all" || row.work.category === state.category));
@@ -120,7 +136,8 @@
       const heading = month !== key ? `<h2 class="collection-month">${key ? key.replace("-", " / ") : "日期未记录"}</h2>` : "";
       month = key;
       const label = isExperience ? genericLabel(row.status) : `评分 ${fmtScore(row.score)}`;
-      return `${heading}<div class="collection-timeline-entry"><time${row.date ? ` datetime="${row.date}"` : ""}>${row.date ? row.date.replaceAll("-", ".") : "日期未记录"}</time>
+      const edit = isExperience ? `<button type="button" class="collection-link" data-edit-record="${esc(row.recordId)}" data-owner="${esc(row.work.id)}" aria-label="修改《${esc(row.work.title)}》的经历">修改</button>` : "";
+      return `${heading}<div class="collection-timeline-entry"><div><time${row.date ? ` datetime="${row.date}"` : ""}>${row.date ? row.date.replaceAll("-", ".") : "日期未记录"}</time>${edit}</div>
         <button class="collection-journey-record" data-collection-work="${esc(row.work.id)}"><span class="collection-thumb">${image(row.work.coverUrl)}</span>
         <span><small class="collection-kicker">${esc(catLabel(row.work.category))} / ${esc(label)}</small><b>${esc(row.work.title)}</b>${row.text ? `<span class="collection-journey-text">${esc(row.text)}</span>` : ""}</span></button></div>`;
     }).join("");
@@ -128,8 +145,49 @@
       <div class="seg" role="group" aria-label="记录类型"><button data-collection-journey-type="experience" class="${isExperience ? "on" : ""}" aria-pressed="${isExperience}">体验</button><button data-collection-journey-type="rating" class="${!isExperience ? "on" : ""}" aria-pressed="${!isExperience}">评分</button></div>
       <label>媒介<select id="collectionJourneyCategory" class="mini"><option value="all">全部媒介</option>${CAT_ORDER.map(key => `<option value="${key}"${state.category === key ? " selected" : ""}>${esc(catLabel(key))}</option>`).join("")}</select></label>
       <div class="collection-years" role="group" aria-label="年份">${["all", ...years].map(y => `<button data-collection-year="${y}" aria-pressed="${state.year === y}">${y === "all" ? "全部年份" : y}</button>`).join("")}</div>
-      <small>以经历日期回顾，补录时间不改写过去。</small></aside>
+      <small>${isExperience ? "以经历日期回顾，补录时间不改写过去。" : "以每次评分的记录日期回顾。"}</small></aside>
       <div><p class="collection-caption" role="status">展示 ${records.length} 条${isExperience ? "经历" : "评分"}</p>${timeline || empty("这段时间还没有记录。")}</div></div>`;
+  }
+
+  function yearlyReview(experiences, ratings) {
+    const years = recordYears(experiences, ratings);
+    if (!years.length) years.push(String(new Date().getFullYear()));
+    if (!years.includes(state.reviewYear)) state.reviewYear = years[0];
+    const { reviewYear: year, reviewCategory: category } = state;
+    const days = new Set(), works = new Set(), completed = new Set();
+    function count(records) {
+      let total = 0;
+      for (const row of records) {
+        if (!row.date.startsWith(year) || (category !== "all" && row.work.category !== category)) continue;
+        days.add(row.date);
+        works.add(row.work.id);
+        if (row.status === "completed") completed.add(row.work.id);
+        total++;
+      }
+      return total;
+    }
+    const experienceCount = count(experiences), ratingCount = count(ratings);
+    let previous, run = 0, longest = 0;
+    for (const day of [...days].sort()) {
+      const utc = Date.parse(day);
+      run = utc - previous === 86400000 ? run + 1 : 1;
+      longest = Math.max(longest, run);
+      previous = utc;
+    }
+    const metrics = [
+      ["days", "记录天数", days.size], ["streak", "最长连续天数", longest], ["works", "记录作品数", works.size],
+      ["completed", "完成作品数", completed.size], ["experiences", "经历条数", experienceCount], ["ratings", "评分次数", ratingCount],
+    ];
+    return `<section class="collection-chart collection-review" aria-labelledby="reviewTitle">
+      <header><div><span class="collection-kicker">YEAR IN REVIEW</span><h2 id="reviewTitle">年度回顾</h2></div>
+        <label>年份<select id="reviewYear" class="mini">${years.map(y => `<option value="${y}"${y === year ? " selected" : ""}>${y} 年</option>`).join("")}</select></label>
+        <label>媒介<select id="reviewCategory" class="mini"><option value="all">全部媒介</option>${CAT_ORDER.map(key => `<option value="${key}"${key === category ? " selected" : ""}>${esc(catLabel(key))}</option>`).join("")}</select></label>
+      </header>
+      <dl aria-live="polite" aria-atomic="true">${metrics.map(([key, title, value]) => `<div><dt>${title}</dt><dd data-review-metric="${key}">${value}</dd></div>`).join("")}</dl>
+      <footer><p>${days.size ? "按有经历或评分的日期和作品去重。年内标记过完成的作品只计一次。" : "这段时间还没有带日期的经历或评分。"}</p>
+        <button class="collection-link" data-review-journey="experience"${experienceCount ? "" : " disabled"}>查看经历 ↗</button>
+        <button class="collection-link" data-review-journey="rating"${ratingCount ? "" : " disabled"}>查看评分 ↗</button>
+      </footer></section>`;
   }
 
   function insights() {
@@ -150,7 +208,7 @@
     };
     const panel = (eyebrow, title, body) => `<article class="collection-chart"><span class="collection-kicker">${eyebrow}</span><h2>${title}</h2>${body}</article>`;
     const cross = S.series.filter(item => item.catMix?.length > 1).length;
-    el("#insightsCollection").innerHTML = `<div class="collection-stats">${stats.map(([value, label]) => `<div><small>${label}</small><strong>${value}</strong></div>`).join("")}</div>
+    el("#insightsCollection").innerHTML = `${yearlyReview(experiences, ratings)}<div class="collection-stats">${stats.map(([value, label]) => `<div><small>${label}</small><strong>${value}</strong></div>`).join("")}</div>
       <div class="collection-insights-grid">
       ${panel("ACTIVITY · 过去十二个月","体验节奏",`<div class="collection-month-chart" aria-label="近十二个月体验次数">${months.map((m,i) => `<div title="${m} · ${steps[i]} 次"><b>${steps[i]}</b><i aria-hidden="true" style="height:${steps[i] / max * 78}%"></i><span>${Number(m.slice(5))}月</span></div>`).join("")}</div>`)}
       ${panel("MEDIA MIX · 收藏构成","跨越不同媒介",bars(Object.entries(mediaCounts(S.works)).map(([key,n]) => [catLabel(key),n,colors[key]])))}
@@ -170,10 +228,18 @@
       if (!button) return;
       const d = button.dataset;
       if (d.collectionPage) setAppView(d.collectionPage);
-      else if (d.collectionCategory) {
+      else if (d.reviewJourney) {
+        state.journeyType = d.reviewJourney;
+        state.year = state.reviewYear;
+        state.category = state.reviewCategory;
+        setAppView("journey");
+        el(`[data-collection-journey-type="${state.journeyType}"]`)?.focus({ preventScroll: true });
+      } else if (d.collectionCategory) {
         S.filters.cat = d.collectionCategory;
         S.filters.status = "all";
-        renderTabs(); renderStatusChips(); renderWall(); setAppView("archive");
+        setAppView("archive");
+      } else if (d.editRecord) {
+        openExperienceEditor("works", d.owner, d.editRecord);
       } else if (d.collectionWork) openCurrentWork(d.collectionWork);
       else if (d.collectionSeries) openCurrentSeries(d.collectionSeries);
       else if (d.collectionSeriesFilter) {
@@ -188,6 +254,13 @@
       }
     }
     ["#sideCategories", "#homeView", "#seriesView", "#journeyView", "#insightsView"].forEach(selector => el(selector)?.addEventListener("click", navigate));
+    el("#insightsView")?.addEventListener("change", event => {
+      const { id, value } = event.target;
+      if (id !== "reviewYear" && id !== "reviewCategory") return;
+      state[id] = value;
+      insights();
+      el(`#${id}`).focus({ preventScroll: true });
+    });
     el("#journeyView")?.addEventListener("change", event => {
       if (event.target.id !== "collectionJourneyCategory") return;
       state.category = event.target.value;

@@ -1,4 +1,4 @@
-/* Shared presentation layer for the exhibit, detail drawer, and edit form. */
+/* Shared presentation layer for the exhibit and edit form. */
 @layer pages{
 
 /* Keep the poster wall calm while giving each cover a little depth. */
@@ -51,49 +51,58 @@
 .exhibit-series-launch:active{transform:scale(.98)}
 .exhibit-series-launch:focus-visible{outline:var(--lenso-focus-width) solid var(--lenso-focus-ring);outline-offset:2px}
 
-/* Details read as one continuous document, with clear section stops. */
-#drawerBody > .section{
-  margin:0;
-  padding:22px 8px;
-  border:0;
-  border-bottom:1px solid color-mix(in srgb,var(--lenso-separator) 78%,transparent);
-  border-radius:0;
-  background:transparent;
-  box-shadow:none;
-}
-#drawerBody > .section:first-child{padding-top:4px}
-#drawerBody > .section:last-child{border-bottom:0}
-#drawerBody .section-head{gap:12px;margin-bottom:16px}
-#drawerBody .section-head h3{font-size:15px}
-#drawerBody .section-head .line{
-  display:block;
-  flex:1;
-  min-width:12px;
-  height:1px;
-  background:color-mix(in srgb,var(--lenso-separator) 80%,transparent);
-}
-#drawerBody .section-head .hint{max-width:48%;font-size:11px}
-#drawerBody .rating-big{font-size:48px}
-#drawerBody .rating-big.none{font-size:18px}
-#drawerBody .rating-top{gap:18px;margin-bottom:16px}
-#drawerBody .timeline{padding-left:24px}
-#drawerBody .tl-item{padding-bottom:20px}
-#drawerBody .drawer-actions{
-  display:flex;
-  gap:9px;
-  flex-wrap:wrap;
-  padding:20px 0 4px;
-}
-
-/* Edit form hierarchy and its always-visible save controls. */
-#addBody > .cover-preview{
+/* 添加与编辑共用尺寸，正文独立滚动，不让操作栏随折叠区挤出视口。 */
+#addModal .modal-box{width:min(820px,100%);max-height:min(900px,calc(100dvh - 48px));min-width:0}
+#addModal .modal-head{gap:12px}
+#addModal #addTitle{flex:none;font-size:1.12rem}
+#addModal #addClose{flex:none;margin-left:auto}
+#addModal #addSteps{margin:0 auto;gap:6px;flex-wrap:nowrap;font-size:.78rem;color:var(--lenso-label-secondary)}
+#addModal #addSteps span{display:flex;align-items:center;justify-content:center;gap:6px;min-width:0;padding:5px 9px}
+#addModal #addSteps b{display:grid;place-items:center;flex:none;width:1.45em;height:1.45em;border-radius:50%;background:var(--lenso-fill-secondary);font-size:.9em}
+#addModal #addSteps .on b{background:var(--lenso-tint);color:var(--lenso-label-on-tint)}
+#addModal #addBody{min-height:0;max-height:none;overflow-y:auto;overscroll-behavior:contain;overflow-wrap:anywhere}
+#addModal .work-heading{margin:0 0 8px;font-size:1rem;font-weight:600}
+#addModal .work-help,#addModal .work-empty{font-size:.8rem;line-height:1.6;color:var(--lenso-label-secondary);margin:0 0 16px}
+#addModal .cat-grid{grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
+#addModal .cat-choice{min-width:0;min-height:94px;height:auto;padding:16px;gap:6px;border:1px solid var(--lenso-separator)}
+#addModal .cat-choice .c-label{font-size:1rem}
+#addModal .cat-choice .c-src{font-size:.75rem;white-space:normal;color:var(--lenso-label-secondary)}
+#addModal .work-lookup .search-row,#addModal .work-lookup .link-row{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:10px}
+#addModal .work-lookup input,#addModal .form-item :is(input,select,textarea){font-size:.86rem}
+#addModal .work-lookup .source-row{gap:7px;margin:12px 0}
+#addModal .source-tab{font-size:.78rem;min-height:34px;height:auto;max-width:100%;padding:6px 12px;white-space:normal}
+#addModal .source-tab.active{box-shadow:inset 0 0 0 1px var(--lenso-tint);background:color-mix(in srgb,var(--lenso-tint) 10%,transparent)}
+#addModal .results{max-height:min(320px,40dvh);margin:14px 0;scrollbar-width:thin}
+#addModal .work-empty{margin:0;padding:16px 10px;text-align:center}
+#addModal .result-title,#addModal .result-meta{white-space:normal;overflow-wrap:anywhere}
+#addModal .result-title{font-size:.86rem}
+#addModal .result-meta{font-size:.75rem;color:var(--lenso-label-secondary)}
+#addModal .work-options{padding:0 14px;border:1px solid var(--lenso-separator);border-radius:12px;margin:10px 0 0}
+#addModal .work-options[open]{padding-bottom:14px}
+#addModal .work-options>summary{padding:12px 0;cursor:pointer;font-size:.84rem;font-weight:550;color:var(--lenso-label-primary)}
+#addModal .work-options>summary::marker{color:var(--lenso-tint-text)}
+#addModal .work-options>summary small{margin-left:8px;font-size:.75rem;font-weight:400;color:var(--lenso-label-secondary)}
+#addModal .work-options>summary:focus-visible{outline:2px solid var(--lenso-focus-ring);outline-offset:2px;border-radius:5px}
+#addModal .work-options .tmdb-import,#addModal .work-options .external-search{margin:0;padding:0;background:none;border:0}
+#addModal .work-options .hint{min-width:0;flex-basis:100%}
+#addModal .tmdb-preview:empty{display:none}
+#addModal .tmdb-preview-actions .btn,#addModal .tmdb-bookmark-actions .btn,#addModal .rf-actions .btn{white-space:normal;max-width:100%;height:auto;padding-block:7px}
+#addModal .work-primary{background:var(--lenso-fill-quaternary);border-radius:16px;padding:16px}
+#addModal .work-primary :is(input,select){background:var(--lenso-background-grouped-secondary)}
+#addModal .work-category{display:flex;align-items:center;flex-wrap:wrap;gap:4px 10px;min-height:40px;font-size:.91rem;font-weight:550}
+#addModal .work-category small{font-size:.76rem;color:var(--lenso-label-secondary);font-weight:400}
+#addModal .work-metadata{margin:14px 0 18px}
+#addModal .edit-tabs button{white-space:normal;min-height:34px;height:auto;font-size:.8rem;padding:6px}
+#addModal #coverUrlInput{margin-top:8px}
+#addModal #workMedia{margin-top:18px}
+#addModal .cover-preview{
   align-items:center;
   padding:14px;
   border:1px solid color-mix(in srgb,var(--lenso-separator) 72%,transparent);
   border-radius:12px;
   background:color-mix(in srgb,var(--lenso-fill-quaternary) 76%,transparent);
 }
-#addBody .form-grid{gap:16px 20px}
+#addModal .form-grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:12px 18px}
 #addBody .form-section-title{
   display:flex;
   grid-column:1/-1;
@@ -107,10 +116,10 @@
 #addBody .form-section-title span{font-size:15px;line-height:1.4;font-weight:600;color:var(--lenso-label-primary)}
 #addBody .form-section-title small{font-size:11px;line-height:1.5;color:var(--lenso-label-tertiary)}
 #addBody .form-item{gap:7px}
-#addBody .form-item label{font-size:12px}
+#addModal .form-item label,#addModal .work-caption{font-size:.78rem;color:var(--lenso-label-secondary)}
 #addBody .form-item textarea{line-height:1.75}
-#addBody .refill-box{margin-top:24px;border:1px solid color-mix(in srgb,var(--lenso-separator) 66%,transparent)}
 #addModal .modal-foot{
+  flex-wrap:wrap;
   position:relative;
   z-index:1;
   padding-top:15px;
@@ -119,34 +128,74 @@
 }
 #addModal .modal-foot .btn-primary{min-width:112px}
 
+/* 仅在明确选择条目后比较来源。 */
+.game-paste,.rf-compare{margin:12px 0;padding:14px;border:1px solid var(--lenso-separator);border-radius:12px;overflow-wrap:anywhere}
+.game-paste summary,.source-details summary,.rf-locks summary{cursor:pointer;font-weight:600}
+.rf-locks{font-size:12px;margin-bottom:12px}
+.rf-locks label{display:grid;grid-template-columns:auto 58px 1fr;align-items:center;gap:8px;padding:6px 0;border-bottom:1px solid var(--lenso-separator);cursor:pointer}
+.rf-locks input{width:16px;height:16px;accent-color:var(--lenso-tint)}
+.rf-locks small{color:var(--lenso-label-secondary);font-size:11px;overflow-wrap:anywhere}
+.game-paste textarea{display:block;width:100%;box-sizing:border-box;margin:6px 0 10px;resize:vertical;padding:10px;line-height:1.6;border:1px solid var(--lenso-separator);border-radius:8px;background:var(--lenso-background-secondary)}
+#gameError,#rfError{font-size:12px;color:var(--lenso-system-red)}
+#gameFacts{overflow-wrap:anywhere}
+.rf-compare h4,.rf-compare p{margin:0 0 10px}
+.rf-compare h4{scroll-margin-top:58px}
+.rf-row{display:grid;gap:8px 14px;grid-template-columns:repeat(2,minmax(0,1fr));padding:11px 0;font-size:12px;border-top:1px solid var(--lenso-separator)}
+.rf-row label{grid-column:1/-1;display:flex;align-items:center;gap:8px;font-weight:600;cursor:pointer}
+.rf-row input{width:17px;height:17px;margin:0;accent-color:var(--lenso-tint)}
+.rf-row small{display:block;color:var(--lenso-label-secondary);font-size:11px}
+.rf-row>div>div{white-space:pre-wrap;max-height:145px;overflow:auto}
+.rf-cover{display:block;max-width:96px;max-height:125px;object-fit:contain;margin-top:4px;border-radius:6px}
+.rf-actions{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:8px;margin-top:10px}
+.source-details{margin:8px 0 18px;font-size:12px;color:var(--im-muted)}
+.source-details summary{color:var(--im-accent)}
+.source-details dl{margin-top:12px}
+@media(max-width:620px){.rf-row,.source-details .im-info-grid{grid-template-columns:minmax(0,1fr)}.rf-actions .btn{white-space:normal}}
+
 @media (max-width:760px){
   .wall.exhibit-grid{gap:19px 13px}
   .exhibit-label{padding:10px;gap:6px}
   .exhibit-series-info{gap:7px;padding-top:8px}
   .exhibit-series-launch{min-height:28px;padding:0 8px;font-size:10.5px}
-  #drawerBody > .section{padding:18px 3px}
-  #drawerBody > .section:first-child{padding-top:2px}
-  #drawerBody .section-head{gap:8px;margin-bottom:13px}
-  #drawerBody .section-head .hint{max-width:52%;font-size:10px}
-  #drawerBody .section-head .line{min-width:6px}
-  #drawerBody .rating-big{font-size:42px}
-  #addBody > .cover-preview{padding:11px}
-  #addBody .form-grid{gap:14px}
+  #addModal .modal-box{max-height:calc(100dvh - 16px)}
+  #addModal .modal-head{flex-wrap:wrap;gap:8px}
+  #addModal #addSteps{order:3;flex:1 0 100%;gap:3px;font-size:.72rem;justify-content:space-between}
+  #addModal #addSteps span{flex:auto;gap:4px;padding:4px 2px}
+  #addModal .cat-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
+  #addModal .cat-choice{min-height:80px;padding:12px}
+  #addModal .cover-preview{padding:11px}
+  #addModal .form-grid{gap:12px}
+  #addModal .work-primary{padding:12px}
+  #addModal .work-options{padding-inline:10px}
+  #addModal .tmdb-preview-card{flex-wrap:wrap}
+  #addModal .tmdb-preview-main{flex:1 1 min(100%,220px)}
   #addBody .form-section-title{flex-wrap:wrap;gap:3px 9px}
   #addBody .form-section-title:not(:first-child){margin-top:7px;padding-top:11px}
   #addModal .modal-foot{padding:11px 16px calc(11px + env(safe-area-inset-bottom,0px))}
 }
 
+@media (max-width:580px){
+  #addModal .form-grid{grid-template-columns:minmax(0,1fr)}
+  #addModal .work-lookup .search-row,#addModal .work-lookup .link-row{gap:6px}
+  #addModal .work-lookup :is(.search-row,.link-row) .btn{padding-inline:12px}
+  #addModal .source-tab{padding:6px 9px}
+  #addModal .cover-preview{align-items:flex-start}
+  #addModal .cp-box{width:70px;height:105px}
+  #addModal .result .refill-tag{display:none}
+  #addModal .modal-foot .btn{font-size:.8rem;height:auto;min-height:36px;max-width:100%;white-space:normal;padding:7px 10px}
+}
+@media (max-height:480px){
+  #addModal .modal-head,#addModal .modal-foot{padding-block:6px;gap:4px}
+  #addModal #addSteps{font-size:.7rem}
+  #addModal .results{max-height:none}
+}
 @media (max-width:420px){
   .wall.exhibit-grid{gap:16px 10px}
   .exhibit-label{padding:9px 8px 10px}
   .exhibit-series-visual{flex-basis:32%;margin-right:0}
   .exhibit-series-info{gap:6px}
   .exhibit-kind{right:9px;top:8px}
-  #drawerBody > .section{padding:16px 1px}
-  #drawerBody .section-head .hint{max-width:46%;font-size:9.5px}
-  #drawerBody .rating-top{gap:12px}
-  #addBody > .cover-preview{align-items:flex-start}
+  #addModal #addSteps b{display:none}
   #addBody .form-section-title small{flex-basis:100%}
   #addModal .modal-foot .btn{min-width:0}
   #addModal .modal-foot .btn-primary{min-width:104px}
