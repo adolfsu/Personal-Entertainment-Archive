@@ -42,7 +42,7 @@ from urllib.request import Request, build_opener, ProxyHandler
 
 import update_release
 from archive_core.http_api import ArchiveRequestHandler
-from archive_core import backup, catalog, douban_game, provenance, source_health, sources, storage, tmdb_api
+from archive_core import assistant_exchange, backup, catalog, douban_game, provenance, source_health, sources, storage, tmdb_api
 from archive_core.sources import (
     _norm_title, _query_year, _valid_year, _bangumi_rank, _cinemeta_year, _cinemeta_list, _cinemeta_rank,
     clean_weread_title, _bilibili_year, _unescape_js, _fanqie_decode_image_url, _fanqie_cover_candidates,
@@ -3828,6 +3828,20 @@ class Handler(ArchiveRequestHandler):
         data = ("\ufeff" + buf.getvalue()).encode("utf-8")
         return self._send(200, data, "text/csv; charset=utf-8",
                           {"Content-Disposition": 'attachment; filename="import_template.csv"'})
+
+    def handle_mirror(self):
+        try:
+            with _lock:
+                revision = library_revision()
+                lib = fill_library_defaults(read_library_file(LIB_PATH))
+                if revision != library_revision():
+                    raise ValueError("档案已变更")
+            snapshot = assistant_exchange.mirror_snapshot(lib, revision)
+            payload = json.dumps(snapshot, ensure_ascii=False, allow_nan=False, indent=2).encode("utf-8")
+        except (ValueError, OSError, TypeError, KeyError):
+            return self.send_json({"ok": False, "error": "镜像生成失败，请检查档案，保留上次镜像"}, 409)
+        name = f"mirror_snapshot_{datetime.now():%Y%m%d_%H%M%S_%f}.json"
+        self._send(200, payload, extra_headers={"Content-Disposition": f'attachment; filename="{name}"'})
 
     def handle_export(self, with_covers):
         if not with_covers:

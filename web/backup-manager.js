@@ -12,6 +12,11 @@
       <select class="mini" id="impMode" aria-label="导入方式"><option value="merge">合并</option><option value="replace">覆盖</option></select>
     </div>
     <div class="tip" id="importStatus" role="status" hidden></div>
+    <div class="settings-caption"><h4>Muse · 助手交换</h4></div>
+    <p class="tip">仅导出基本资料与经历摘要，不含图片、音乐和设置。镜像不能用来恢复档案。</p>
+    <div class="media-cleanup-actions">
+      <a class="btn" href="/api/assistant/mirror">导出轻量镜像 JSON</a>
+    </div>
     <div class="settings-caption"><h4>导入旧记录</h4></div>
     <div class="tip">支持 CSV 和 JSON。标题与分类相同的行合并为一部作品。经历按日期、内容和状态去重，日期可留空。完整表头见 CSV 模板。</div>
     <div class="media-cleanup-actions">

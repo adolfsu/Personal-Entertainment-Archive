@@ -203,6 +203,8 @@ class ArchiveRequestHandler(BaseHTTPRequestHandler):
                 return self.serve_file(os.path.join(self.web_dir, os.path.basename(p)))
             if p == "/api/bootstrap":
                 return self.handle_bootstrap()
+            if p == "/api/assistant/mirror":
+                return self.handle_mirror()
             if p == "/api/export":
                 return self.handle_export(bool(qs.get("covers", ["0"])[0] in ("1", "true")))
             if p == "/api/template.csv":

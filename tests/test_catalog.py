@@ -31,6 +31,34 @@ class TestCatalog(core.ServerCase):
         self.assertEqual(status, 200, result)
         return result
 
+    def test_T08_mirror_is_readonly_and_whitelisted(self):
+        lib = server.load_library()
+        lib['works'][0].update(bgm={'url': 'private.mp3'}, cover='private.jpg',
+                              creators=[{'name': '甲', 'photo': 'private.png'}],
+                              source={'name': 'tmdb', 'type': 'season', 'id': '82765:7'},
+                              summary=r'C:\private\notes', experiences=[dict(date='2024-01-01', status='active',
+                              content='文'*180, imageUrls=['private.jpg'])])
+        server.write_library(lib)
+        before = server.library_revision()
+        r = self.request('GET', 'assistant/mirror')
+        self.assertEqual(before, server.library_revision())
+        self.assertEqual(r['revision'], before)
+        self.assertTrue(r['complete'])
+        self.assertEqual(r['works'][0]['refs'][0]['id'], '82765:7')
+        self.assertEqual(len(r['works'][0]['experiences'][0]['content']), 120)
+        for key in ('private', 'settings', 'imageUrls', 'cover', 'bgm', 'userFields', 'ratingHistory'):
+            self.assertNotIn(key, json.dumps(r))
+
+    def test_T09_invalid_snapshot_never_replaces_previous(self):
+        from archive_core.assistant_exchange import validate_mirror
+        old = self.request('GET', 'assistant/mirror')
+        current = old
+        for bad in ('{', dict(old, protocolVersion=2), dict(old, complete=False), dict(old, works=[{}])):
+            with self.assertRaises(ValueError):
+                current = validate_mirror(bad)
+            self.assertIs(current, old)
+        self.assertEqual(validate_mirror(json.dumps(old)), old)
+
     def test_create_compares_final_values_and_manual_locks_preserve_origin(self):
         source = {"name": "bangumi", "id": "101"}
         draft = {"title": "原题", "summary": "站点简介", "source": source,
