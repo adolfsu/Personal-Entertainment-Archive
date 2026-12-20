@@ -14,7 +14,7 @@ from urllib.parse import urlsplit
 FIELDS = ("title", "originalTitle", "year", "summary", "cover", "ratingRef",
           "tags", "aliases", "creators", "infobox")
 KINDS = {"bangumi": ("subject",), "douban": ("book", "movie"), "douban_game": ("game",),
-         "tmdb": ("movie", "tv"), "cinemeta": ("title", "movie", "series"), "steam": ("game",),
+         "tmdb": ("movie", "tv", "season"), "cinemeta": ("title", "movie", "series"), "steam": ("game",),
          "weread": ("book",), "bilibili": ("season",), "anilist": ("anime",), "youshu": ("book",),
          "qidian": ("book",), "fanqie": ("book",), "ciweimao": ("book",), "hongguo": ("series",)}
 PROVIDERS = set(KINDS) | {"manual", "link", "web"}
@@ -36,7 +36,9 @@ def _source(work):
 def _ident(provider, kind, ident):
     if provider not in KINDS or kind not in KINDS[provider]:
         return None
-    if provider == "cinemeta":
+    if provider == "tmdb" and kind == "season":
+        valid = re.fullmatch(r"[1-9][0-9]{0,11}:(?:0|[1-9][0-9]{0,5})", ident)
+    elif provider == "cinemeta":
         valid = re.fullmatch(r"tt[0-9]{5,12}", ident)
     elif provider == "weread":
         valid = re.fullmatch(r"[A-Za-z0-9_-]{1,64}", ident)

@@ -2378,10 +2378,9 @@ def tmdb_request(body):
 
 
 def _tmdb_work_identity(work):
-    if work and work.get("provenance"):
-        identity = provenance.active_identity(work, "tmdb")
-        if identity:
-            return identity
+    identity = provenance.active_identity(work, "tmdb")
+    if identity:
+        return identity
     src = (work or {}).get("source")
     if not isinstance(src, dict) or src.get("name") != "tmdb":
         return None

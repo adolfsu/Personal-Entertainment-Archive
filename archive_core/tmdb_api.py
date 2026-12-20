@@ -16,6 +16,7 @@ from itertools import zip_longest
 from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import getproxies, proxy_bypass
 
+from . import provenance
 from .provider_config import ProviderConfig
 from .source_health import note
 
@@ -149,6 +150,13 @@ def _text(value, limit=200):
 def _id(value):
     text = str(value) if type(value) in (str, int) else ""
     return text if re.fullmatch(r"[1-9][0-9]{0,11}", text) else ""
+
+
+def season_path(identity):
+    if not isinstance(identity, str) or not provenance._ident("tmdb", "season", identity):
+        raise TMDBError("skipped")
+    show, number = identity.split(":")
+    return f"tv/{show}/season/{number}"
 
 
 def _poster(path, size):

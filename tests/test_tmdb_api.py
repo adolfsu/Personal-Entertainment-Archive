@@ -360,3 +360,34 @@ class TMDBTests(unittest.TestCase):
                 self.assertEqual(self.client.test(), {"ok": True, "route": "simulated"})
         self.assertEqual(now[0], 2.0)
         self.assertEqual(self.get.call_count, 3)
+
+
+class SeasonIdentityTests(unittest.TestCase):
+    def work(self, kind, tid):
+        return {"id": "w_" + tid, "category": "movie", "title": "Doctor Y",
+                "source": {"name": "tmdb", "type": kind, "id": tid}}
+
+    def test_T01_different_seasons_and_tv(self):
+        from archive_core import provenance as p
+        lib = {"works": [self.work("tv", "82765"), self.work("season", "82765:6")]}
+        p.ensure_unique(lib, self.work("season", "82765:7"))
+        self.assertEqual(api.season_path("82765:7"), "tv/82765/season/7")
+        for bad in ("0:2", "82765:07", "82765:-1", "82765:7/credits"):
+            with self.assertRaises(api.TMDBError):
+                api.season_path(bad)
+
+    def test_T02_same_season_rejected(self):
+        from archive_core import provenance as p
+        work = self.work("season", "82765:7")
+        with self.assertRaises(p.Conflict):
+            p.ensure_unique({"works": [work]}, dict(work, id="w_other"))
+
+    def test_T03_legacy_refs_preview(self):
+        from archive_core import provenance as p
+        work = self.work("tv", "82765")
+        work["provenance"] = {"v": 1, "fields": {}, "refs": {
+            "r1": {"provider": "tmdb", "kind": "tv", "id": "82765"}}}
+        before = json.dumps(work)
+        self.assertEqual(p.active_identity(work, "tmdb"), ("tv", "82765"))
+        self.assertTrue(p.preview(work, {"title": "新标题"}, "rev")["ok"])
+        self.assertEqual(json.dumps(work), before)
