@@ -19,7 +19,7 @@
     const experiences = [], ratings = [];
     for (const work of works) {
       (work.experiences || []).forEach((record, index) => experiences.push({
-        work, date: dateOnly(record.date), order: record.createdAt || "", index,
+        work, recordId: record.id, date: dateOnly(record.date), order: record.createdAt || "", index,
         status: record.status, text: record.content,
       }));
       (work.ratingHistory || []).forEach((record, index) => {
@@ -120,7 +120,8 @@
       const heading = month !== key ? `<h2 class="collection-month">${key ? key.replace("-", " / ") : "日期未记录"}</h2>` : "";
       month = key;
       const label = isExperience ? genericLabel(row.status) : `评分 ${fmtScore(row.score)}`;
-      return `${heading}<div class="collection-timeline-entry"><time${row.date ? ` datetime="${row.date}"` : ""}>${row.date ? row.date.replaceAll("-", ".") : "日期未记录"}</time>
+      const edit = isExperience ? `<button type="button" class="collection-link" data-edit-record="${esc(row.recordId)}" data-owner="${esc(row.work.id)}" aria-label="修改《${esc(row.work.title)}》的经历">修改</button>` : "";
+      return `${heading}<div class="collection-timeline-entry"><div><time${row.date ? ` datetime="${row.date}"` : ""}>${row.date ? row.date.replaceAll("-", ".") : "日期未记录"}</time>${edit}</div>
         <button class="collection-journey-record" data-collection-work="${esc(row.work.id)}"><span class="collection-thumb">${image(row.work.coverUrl)}</span>
         <span><small class="collection-kicker">${esc(catLabel(row.work.category))} / ${esc(label)}</small><b>${esc(row.work.title)}</b>${row.text ? `<span class="collection-journey-text">${esc(row.text)}</span>` : ""}</span></button></div>`;
     }).join("");
@@ -173,7 +174,9 @@
       else if (d.collectionCategory) {
         S.filters.cat = d.collectionCategory;
         S.filters.status = "all";
-        renderTabs(); renderStatusChips(); renderWall(); setAppView("archive");
+        setAppView("archive");
+      } else if (d.editRecord) {
+        openExperienceEditor("works", d.owner, d.editRecord);
       } else if (d.collectionWork) openCurrentWork(d.collectionWork);
       else if (d.collectionSeries) openCurrentSeries(d.collectionSeries);
       else if (d.collectionSeriesFilter) {

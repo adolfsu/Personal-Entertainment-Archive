@@ -11,6 +11,7 @@ import zipfile
 import zlib
 from unittest import mock
 import test_core as core
+from test_audio import request
 
 
 def png(color=(43, 76, 102)):
@@ -49,6 +50,45 @@ class TestLocalBackgroundMedia(core.ServerCase):
             status, data = core.http_json('POST', '/api/backgrounds', {'url': 'https://example.com/original.png'})
         self.assertEqual(status, 200, data)
         return data['image']['url'], raw
+
+    def test_hashed_images_support_browser_cache_and_head(self):
+        url, raw = self.add()
+        status, result, headers = request('GET', url)
+        self.assertEqual((status, result), (200, raw))
+        self.assertEqual(headers.get_all('Cache-Control'), ['private, max-age=31536000, immutable'])
+        status, result, head = request('HEAD', url)
+        self.assertEqual((status, result), (200, b''))
+        self.assertEqual(head['Content-Type'], 'image/png')
+        self.assertEqual(int(head['Content-Length']), len(raw))
+        self.assertEqual(head['ETag'], headers['ETag'])
+        validators = '"old", ' + headers['ETag'].removeprefix('W/')
+        status, result, cached = request('GET', url, headers={'If-None-Match': validators})
+        self.assertEqual((status, result), (304, b''))
+        self.assertEqual(cached['ETag'], headers['ETag'])
+        self.assertEqual(cached['Cache-Control'], headers['Cache-Control'])
+        self.assertIsNone(cached['Content-Length'])
+
+    def test_mutable_cover_and_preview_revalidate_after_same_size_replacement(self):
+        core.server.ensure_dirs()
+        name = '1234567890abcdef.png'
+        first, second = png((11, 90, 180)), png((180, 90, 11))
+        self.assertEqual(len(first), len(second))
+        path = os.path.join(core.server.COVER_DIR, name)
+        with mock.patch.object(core.server, 'cache_remote_image', return_value=path):
+            for url in ['/covers/' + name, '/api/img?url=https://example.com/a.png']:
+                core.server.store_media('covers', name, first, replace=True)
+                status, result, headers = request('GET', url)
+                self.assertEqual((status, result), (200, first))
+                self.assertEqual(headers.get_all('Cache-Control'), ['private, no-cache'])
+                match = {'If-None-Match': headers['ETag']}
+                self.assertEqual(request('GET', url, headers=match)[:2], (304, b''))
+                core.server.store_media('covers', name, second, replace=True)
+                status, result, changed = request('GET', url, headers=match)
+                self.assertEqual((status, result), (200, second))
+                self.assertNotEqual(changed['ETag'], headers['ETag'])
+        os.remove(path)
+        status, _, headers = request('GET', '/covers/' + name, headers={'If-None-Match': '*'})
+        self.assertEqual((status, headers['Cache-Control']), (404, 'no-store'))
 
     def test_download_keeps_original_bytes_deduplicates_and_does_not_save_form(self):
         core.server.load_library()

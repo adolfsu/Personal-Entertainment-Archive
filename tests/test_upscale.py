@@ -86,6 +86,13 @@ class TestUpscale(core.ServerCase):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / name
             path.write_bytes(out)
+            history = server.write_snapshots()
+            before = Path(server.LIB_PATH).read_bytes()
+            with mock.patch.object(server, "store_media", side_effect=OSError("full")):
+                with self.assertRaises(OSError):
+                    server.commit_upscale([(row, path, name)])
+            self.assertEqual(server.write_snapshots(), history)
+            self.assertEqual(Path(server.LIB_PATH).read_bytes(), before)
             self.assertEqual(server.commit_upscale([(row, path, name)]), (1, 2))
             self.assertEqual(server.commit_upscale([(row, path, name)]), (0, 0))
         after = server.load_library()

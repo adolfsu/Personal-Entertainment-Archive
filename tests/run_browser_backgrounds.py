@@ -5,6 +5,8 @@ import shutil
 import sys
 import tempfile
 
+from browser_support import serve
+
 ROOT = Path(__file__).resolve().parent.parent
 with tempfile.TemporaryDirectory(prefix='grdag-background-ui-') as temporary:
     base = Path(temporary)
@@ -40,9 +42,4 @@ with tempfile.TemporaryDirectory(prefix='grdag-background-ui-') as temporary:
         lib['works'].append(work)
     server.write_library(lib)
     print(origin + '/static/backgrounds-browser.html', flush=True)
-    try:
-        httpd.serve_forever()
-    except KeyboardInterrupt:
-        pass
-    finally:
-        httpd.server_close()
+    serve(httpd)

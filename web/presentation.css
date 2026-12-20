@@ -34,6 +34,14 @@
 .wall.exhibit-grid .exhibit-work{
   display:flex;flex-direction:column;height:auto;transform:none;border-radius:16px;
 }
+/* 按整行分组，屏外只保留组高度。封面按内宽 2:3 排版，计入边框后比系列行矮 1px。 */
+.exhibit-batch{
+  grid-column:1/-1;display:grid;grid-template-columns:repeat(var(--wall-columns),minmax(0,1fr));
+  align-items:start;gap:inherit;min-width:0;
+  --card-height:calc(var(--exhibit-row-height) - 1px);
+  content-visibility:auto;overflow-clip-margin:24px;
+  contain-intrinsic-block-size:calc(var(--rows) * (var(--card-height) + var(--wall-row-gap)) - var(--wall-row-gap));
+}
 .exhibit-cover{position:relative;aspect-ratio:2/3;overflow:hidden;background:var(--exhibit-placeholder-surface)}
 .exhibit-cover>img,.exhibit-series-cover>img{position:absolute;inset:0;display:block;width:100%;height:100%;object-fit:cover}
 .exhibit-cover>img[hidden],.exhibit-series-cover>img[hidden]{display:none}
@@ -74,7 +82,7 @@
 .exhibit-status[data-status="dropped"]{color:var(--exhibit-status-dropped)}
 .exhibit-series-name{margin-top:auto;min-height:14px;font-size:10px;line-height:1.4;color:var(--exhibit-card-subtle);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .wall.exhibit-grid .exhibit-series{
-  grid-column:span var(--exhibit-series-span);height:var(--exhibit-row-height);min-height:0;
+  grid-column:span var(--exhibit-series-span);height:auto;min-height:var(--exhibit-row-height);
   display:flex;align-items:center;gap:clamp(12px,2vw,24px);padding:20px;border-radius:16px;overflow:hidden;
 }
 .exhibit-kind{position:absolute;right:12px;top:11px;color:var(--exhibit-card-muted);font-size:10px;letter-spacing:.12em;border:1px solid var(--exhibit-card-border);padding:3px 6px;border-radius:5px}
@@ -122,6 +130,7 @@ html[data-theme="shelf"] .wall.exhibit-grid{
 html[data-theme="shelf"] .wall.exhibit-grid .exhibit-work,
 html[data-theme="shelf"] .wall.exhibit-grid .exhibit-series{border-radius:3px 9px 9px 3px;box-shadow:-2px 4px 0 -1px var(--paper-2),-5px 8px 13px color-mix(in srgb,var(--lenso-glass-shadow) 55%,transparent)}
 html[data-theme="shelf"] .exhibit-label{padding-left:14px;font-family:var(--lenso-font-book)}
+html[data-theme="shelf"] .exhibit-batch{--card-height:var(--book-h)}
 }
 @layer pages{
 @media (hover:hover) and (pointer:fine){

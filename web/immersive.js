@@ -2,7 +2,8 @@
 (() => {
   const esc = value => String(value ?? "").replace(/[&<>"']/g, char => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;" })[char]);
   const progressKeys = /^(进度|阅读进度|观看进度|游玩进度|当前进度|当前集数|当前章节|完成进度|已读章节|已看集数)$/;
-  const sortedRecords = work => (work.experiences || []).slice().sort((a, b) => (b.date || "").localeCompare(a.date || "") || (b.createdAt || "").localeCompare(a.createdAt || ""));
+  // 服务端按日期、添加时间、入库顺序升序返回。同秒导入的经历也要让最后一条排在最前面。
+  const sortedRecords = work => (work.experiences || []).slice().reverse();
 
   function workContent(work, labels) {
     const rating = work.rating == null ? "未评分" : Number(work.rating).toFixed(1);
@@ -35,9 +36,10 @@
     const creators = work.creators || [];
     const experiences = sortedRecords(work);
     const gallery = ArchiveV2.gallery?.collect(work, experiences);
+    const votes = work.ratingMeta?.total ?? work.ratingMeta?.votes;
     const fields = [["年份", work.year], ["状态", labels.status], ["收藏于", (work.createdAt || "").replace("T", " ").slice(0, 16)],
       ["最近经历", work.lastExperienceAt], ["来源", work.source?.label || work.source?.name],
-      ["来源评分", work.ratingRef == null ? "" : `${Number(work.ratingRef).toFixed(1)}${work.ratingMeta?.total ? ` · ${work.ratingMeta.total} 人` : ""}`]]
+      ["来源评分", work.ratingRef == null ? "" : `${Number(work.ratingRef).toFixed(1)}${votes != null ? ` · ${votes} 人` : ""}`]]
       .filter(([, value]) => value != null && value !== "");
     const tags = (work.tags || []).filter(Boolean), infobox = (work.infobox || []).filter(item => item?.key && item?.value != null);
     const userFields = (work.userFields || []).filter(item => item?.key && item?.value != null), history = work.ratingHistory || [];
@@ -56,18 +58,18 @@
         ${infobox.length ? `<section class="im-section"><h2>来源详情 <small>${infobox.length} 项</small></h2><dl class="im-info-grid">${info(infobox.map(item => [item.key, item.value]))}</dl></section>` : ""}
         ${seriesLinks.length ? `<section class="im-section"><h2>所属系列</h2><div class="im-series-links">${seriesLinks.map(link => `<button type="button" data-im-action="series" data-im-series="${esc(link.id)}">${esc(link.name)}<small>${esc(link.role || "")}</small></button>`).join("")}</div></section>` : ""}
         ${gallery?.section() || ""}
-        <section class="im-section im-records"><h2>我的经历 <small>${experiences.length}</small></h2>${experiences.length ? experiences.map(record => `<div class="im-record"><div class="im-record-meta"><time>${esc(record.date)}</time><span>${esc(labels.recordStatus(record.status))}</span>${record.id === work.currentExperienceId ? "<span>当前状态</span>" : ""}<button type="button" data-im-action="delete-experience" data-im-experience="${esc(record.id)}">删除</button></div>${record.content || !gallery?.has(record) ? `<p>${esc(record.content || "已记录此状态")}</p>` : ""}${gallery?.forRecord(record) || ""}</div>`).join("") : "<p class='im-muted'>还没有经历记录。</p>"}
+        <section class="im-section im-records"><h2>我的经历 <small>${experiences.length}</small></h2>${experiences.length ? experiences.map(record => `<div class="im-record"><div class="im-record-meta"><time>${esc(record.date)}</time><span>${esc(labels.recordStatus(record.status))}</span>${record.id === work.currentExperienceId ? "<span>当前状态</span>" : ""}<button type="button" data-im-action="edit-experience" data-im-experience="${esc(record.id)}">修改</button><button type="button" data-im-action="delete-experience" data-im-experience="${esc(record.id)}">删除</button></div>${record.content || !gallery?.has(record) ? `<p>${esc(record.content || "已记录此状态")}</p>` : ""}${gallery?.forRecord(record) || ""}</div>`).join("") : "<p class='im-muted'>还没有经历记录。</p>"}
           <div class="im-work-form" data-im-experience-form><label>添加经历 <input type="date" data-im-experience-date></label><select data-im-experience-status aria-label="经历状态">${statusOptions.map(([key, value]) => `<option value="${esc(key)}">${esc(value)}</option>`).join("")}</select><textarea data-im-experience-content rows="2" placeholder="进度或备注" aria-label="经历内容"></textarea>${ArchiveV2.gallery?.editorMarkup || ""}<button type="button" class="im-button" data-im-action="add-experience">添加经历</button></div>
         </section>
         <section class="im-section"><h2>评分记录</h2><div class="im-work-form im-score-form"><label>个人评分 <input type="range" min="0" max="10" step="0.5" value="${work.rating == null ? 8 : Number(work.rating)}" data-im-score-range><output data-im-score-output>${work.rating == null ? "8.0" : Number(work.rating).toFixed(1)}</output></label><input type="text" data-im-score-reason placeholder="评分原因（可选）"><button type="button" class="im-button" data-im-action="save-rating">记录评分</button></div>
-          ${history.length ? `<div class="im-rating-history">${history.slice().reverse().map(entry => `<div><time>${esc((entry.at || "").replace("T", " ").slice(0, 16))}</time><strong>${Number(entry.score).toFixed(1)}</strong><span>${esc(entry.reason || "")}</span></div>`).join("")}</div>` : "<p class='im-muted'>还没有评分变化记录。</p>"}
+          ${history.length ? `<div class="im-rating-history">${history.slice().reverse().map(entry => `<div><time>${esc((entry.at || entry.date || "").replace("T", " ").slice(0, 16))}</time><strong>${Number(entry.score).toFixed(1)}</strong><span>${esc(entry.reason || "")}</span></div>`).join("")}</div>` : "<p class='im-muted'>还没有评分变化记录。</p>"}
         </section>
         <section class="im-section"><h2>我的字段</h2>${userFields.length ? `<dl class="im-info-grid">${info(userFields.map(field => [field.key, field.value]))}</dl>` : "<p class='im-muted'>还没有自定义字段。</p>"}<div class="im-work-form im-user-field-form"><input type="text" data-im-user-field-key placeholder="字段名"><input type="text" data-im-user-field-value placeholder="内容"><button type="button" class="im-button" data-im-action="add-user-field">添加字段</button></div></section>
         <section class="im-section im-work-actions"><button type="button" class="im-button" data-im-action="delete-work">删除作品</button></section>
       </div>`;
   }
 
-  function create({ root, getWork, getWorks, getSeries = () => null, getLabels, getSeriesLinks = () => [], getBackgroundSettings = () => ({}), openEdit = () => {}, onOpenSeries = () => {}, onManageSeries = () => {}, onRateWork = () => {}, onAddExperience = () => {}, onDeleteExperience = () => {}, onAddUserField = () => {}, onDeleteWork = () => {}, captureOrigin, restoreOrigin, mainRoots, notify = () => {} }) {
+  function create({ root, getWork, getWorks, getSeries = () => null, getLabels, getSeriesLinks = () => [], getBackgroundSettings = () => ({}), openEdit = () => {}, onOpenSeries = () => {}, onManageSeries = () => {}, onRateWork = () => {}, onAddExperience = () => {}, onEditExperience = () => {}, onDeleteExperience = () => {}, onAddUserField = () => {}, onDeleteWork = () => {}, captureOrigin, restoreOrigin, mainRoots, notify = () => {} }) {
     const loader = ArchiveV2.backgrounds.createLoader();
     const seriesBackgrounds = ArchiveV2.seriesImmersive.createBackgrounds();
     const music = ArchiveV2.audioPlayer;
@@ -185,6 +187,8 @@
           dstImg = typeof prepareTarget === "function" ? prepareTarget() : null;
           if (dstImg) tagCoverVt(dstImg);
         });
+        // 调整窗口大小会让浏览器跳过过渡，DOM 更新仍会完成。
+        vt.ready?.catch(() => {});
         Promise.resolve(vt?.finished).finally(() => {
           if (vtSeq !== coverVtSeq) {
             markFinished?.();
@@ -239,6 +243,7 @@
       return cats.length===1?cats[0]:"系列";
     }
     function filmMatches(item) {
+      if (catalogState.category === "all" && !catalogState.query.trim()) return true;
       const members=item.type==="series"?ArchiveV2.seriesImmersive.members(item.entity,getWork):[item.entity];
       const categoryOk=catalogState.category==="all"||(item.type==="series"?members.some(work=>(getLabels(work).category||"其它")===catalogState.category):filmCategory(item)===catalogState.category);
       const q=catalogState.query.trim().toLocaleLowerCase();
@@ -247,20 +252,38 @@
     }
     function renderFilmstrip() {
       const strip=root.querySelector(".im-filmstrip");if(!strip||!session)return;
-      const items=queueItems(), currentId=session.page==="series"?(session.navigationAnchor||session.seriesId):session.currentId;
+      const items = queueItems();
+      strip.dataset.count = String(items.length);
+      strip.dataset.queueMode = items.some(item => item.type === "series") ? "entities" : "works";
+      // 详情初次打开和保存时，收起的队列只记录范围。展开时再按最新资料生成胶片。
+      if (!root.classList.contains("filmstrip-open")) {
+        strip.replaceChildren();
+        return;
+      }
+      const currentId=session.page==="series"?(session.navigationAnchor||session.seriesId):session.currentId;
       const current=items.find(item=>item.id===currentId)||(session.page==="series"&&session.seriesId?items.find(item=>item.type==="work"&&(item.entity.primarySeriesId===session.seriesId||getSeries(session.seriesId)?.members?.some(member=>member.id===item.id))):null);
       const selectedId=current?.id||currentId;
       const cats=[...new Set(items.flatMap(item=>item.type==="series"?ArchiveV2.seriesImmersive.members(item.entity,getWork).map(work=>getLabels(work).category||"其它"):[filmCategory(item)]))];
       if(catalogState.category!=="all"&&!cats.includes(catalogState.category))catalogState.category="all";
-      const visible=items.filter(item=>filmMatches(item)||item.id===selectedId);
       const options=[`<option value="all">全部分类</option>`,...cats.map(cat=>`<option value="${esc(cat)}" ${catalogState.category===cat?"selected":""}>${esc(cat)}</option>`)].join("");
-      const cards=visible.map(item=>{const entity=item.entity,title=entity.title||entity.name||"未命名",cover=entity.coverUrl||(item.type==="series"?ArchiveV2.seriesImmersive.members(entity,getWork).find(work=>work.coverUrl)?.coverUrl:""),selected=item.id===selectedId,filterExempt=selected&&!filmMatches(item),index=items.findIndex(x=>x.id===item.id)+1;
+      const cards = items.map((item, position) => {
+        const selected = item.id === selectedId;
+        const filterExempt = !filmMatches(item);
+        if (filterExempt && !selected) return "";
+        const index = position + 1;
+        const entity = item.entity;
+        const title = entity.title || entity.name || "未命名";
+        const cover = entity.coverUrl || (item.type === "series" ? ArchiveV2.seriesImmersive.members(entity, getWork).find(work => work.coverUrl)?.coverUrl : "");
         const kind=item.type==="series"?"系列":filmCategory(item);
         return `<button type="button" class="im-film-item${selected?" is-current":""}${filterExempt?" is-filter-exempt":""}" data-im-action="film-jump" data-im-film-id="${esc(item.id)}" data-im-film-type="${item.type}" aria-label="${esc(kind+" · "+title+(filterExempt?"，当前项，不符合筛选":""))}" aria-current="${selected?"true":"false"}" title="${esc(title+(filterExempt?" · 当前项，不符合筛选":""))}"><span class="im-film-cover">${cover?`<img src="${esc(cover)}" alt="" loading="lazy" decoding="async" data-im-poster>`:`<span class="im-film-placeholder">${esc(kind)}</span>`}<span class="im-film-index">${index}</span>${filterExempt?`<span class="im-film-filter-note">当前</span>`:""}</span><span class="im-film-title">${esc(title)}</span></button>`;
       }).join("");
       strip.innerHTML=`<div class="im-film-controls"><input type="search" data-im-film-search aria-label="搜索浏览队列" placeholder="搜索队列" value="${esc(catalogState.query)}"><select data-im-film-category aria-label="按分类筛选">${options}</select></div><div class="im-film-track" role="region" aria-label="当前浏览队列">${cards||`<span class="im-film-empty-state">没有匹配项</span>`}</div><div class="im-film-edge im-film-edge-left" data-film-edge="-1" aria-hidden="true"></div><div class="im-film-edge im-film-edge-right" data-film-edge="1" aria-hidden="true"></div>`;
-      strip.dataset.count=String(items.length);strip.dataset.queueMode=items.some(item=>item.type==="series")?"entities":"works";
       requestAnimationFrame(()=>strip.querySelector(".im-film-item.is-current")?.scrollIntoView({block:"nearest",inline:"nearest"}));bindPosters();
+    }
+    function showFilmstrip() {
+      if (root.classList.contains("filmstrip-open")) return;
+      root.classList.add("filmstrip-open");
+      if (!root.querySelector(".im-film-track")) renderFilmstrip();
     }
     function stopFilmEdge() { cancelAnimationFrame(catalogState.edgeFrame);catalogState.edgeFrame=0;catalogState.edge=0; }
     function runFilmEdge() {
@@ -552,8 +575,9 @@
         openArchive: record => toggleCategoryArchive(true, record),
         saveComment: async (id, entry) => {
           const mounted = categoryDetail;
+          const previous = getWork(id);
           const saved = await onAddExperience(id, entry);
-          if (saved && mounted === categoryDetail && session && !session.editing && session.currentId === id) {
+          if (saved && previous === getWork(id) && mounted === categoryDetail && session && !session.editing && session.currentId === id) {
             refreshWorkPane();
           }
           return saved;
@@ -712,6 +736,9 @@
         const id = session.currentId;
         experienceImages.save(id, experience => onAddExperience(id, experience));
       }
+      else if (action === "edit-experience" && session?.page === "work") {
+        onEditExperience(session.currentId, event.target.closest("[data-im-experience]").dataset.imExperience);
+      }
       else if (action === "delete-experience" && session?.page === "work") {
         onDeleteExperience(session.currentId, event.target.closest("[data-im-experience]")?.dataset.imExperience);
       }
@@ -732,7 +759,8 @@
       else if (action === "film-reveal") {
         const nextOpen = !(root.classList.contains("filmstrip-pinned") && root.classList.contains("filmstrip-open"));
         root.classList.toggle("filmstrip-pinned", nextOpen);
-        root.classList.toggle("filmstrip-open", nextOpen);
+        if (nextOpen) showFilmstrip();
+        else root.classList.remove("filmstrip-open");
         root.querySelector(".im-queue-btn")?.setAttribute("aria-pressed", String(nextOpen));
       }
       else if (action === "film-jump") {
@@ -777,7 +805,7 @@
       if(event.pointerType!=="touch"){
         const edge=event.target.closest("[data-film-edge]");
         if(edge){catalogState.edge=Number(edge.dataset.filmEdge);catalogState.edgeAt=performance.now();if(!catalogState.edgeFrame)catalogState.edgeFrame=requestAnimationFrame(runFilmEdge);}
-        if(event.target.closest("[data-film-reveal]"))root.classList.add("filmstrip-open");
+        if(event.target.closest("[data-film-reveal]")) showFilmstrip();
       }
       if (event.pointerType === "touch" || session?.page !== "series") return;
       const card = event.target.closest("[data-im-member]");
@@ -791,7 +819,7 @@
       if (card && !card.contains(event.relatedTarget)) seriesBackgrounds.resume();
     };
     root.onfocusin = event => {
-      if(event.target.closest(".im-filmstrip"))root.classList.add("filmstrip-open");
+      if(event.target.closest(".im-filmstrip")) showFilmstrip();
       if (session?.page !== "series" || !event.target.matches(":focus-visible")) return;
       const card = event.target.closest("[data-im-member]");
       if (card) seriesBackgrounds.preview(getWork(card.dataset.imMember));
@@ -803,7 +831,7 @@
     root.onpointermove=event=>{
       if(event.pointerType==="touch")return;
       const rect=root.getBoundingClientRect();
-      if(event.clientY>=rect.bottom-14)root.classList.add("filmstrip-open");
+      if(event.clientY>=rect.bottom-14) showFilmstrip();
       else if(!root.classList.contains("filmstrip-pinned")&&!event.target.closest(".im-filmstrip,[data-film-reveal]"))root.classList.remove("filmstrip-open");
     };
     root.onkeydown = event => {

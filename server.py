@@ -19,6 +19,7 @@ import logging.handlers
 import mimetypes
 import os
 import re
+import shutil
 import socket
 import stat
 import struct
@@ -31,8 +32,8 @@ import uuid
 import webbrowser
 import zipfile
 import zlib
-from contextlib import contextmanager
-from datetime import datetime
+from contextlib import contextmanager, nullcontext
+from datetime import datetime, timedelta
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
 from urllib.error import HTTPError, URLError
@@ -85,11 +86,16 @@ DATA_DIR = os.path.join(BASE_DIR, "data")
 COVER_DIR = os.path.join(DATA_DIR, "covers")
 AUDIO_DIR = os.path.join(DATA_DIR, "audio")
 AUDIO_LIMIT = 30 * 1024 * 1024
+ZIP_CHUNK_SIZE = 1024 * 1024
 BACKGROUND_IMAGE_LIMIT = 20 * 1024 * 1024
 BACKUP_DIR = os.path.join(BASE_DIR, "backups")
 DAILY_BACKUP_DIR = os.path.join(BACKUP_DIR, "daily")          # 每日自动备份，只保留最近 15 天
 PRE_RESTORE_DIR = os.path.join(BACKUP_DIR, "pre-restore")     # 恢复/撤销前的安全快照，不参与自动清理
 UNDO_USED_DIR = os.path.join(BACKUP_DIR, "undo-used")         # 已被「撤销」消费掉的写前快照
+UNDO_BOUNDARY = os.path.join(BACKUP_DIR, ".undo-boundary")
+WRITE_SNAPSHOT = re.compile(r"library_\d{8}_\d{6}(?:_\d{6})?\.json")
+DAILY_SNAPSHOT = re.compile(r"library_\d{4}-\d{2}-\d{2}\.json")
+SAFETY_SNAPSHOT = re.compile(r"(?:恢复|撤销)前_\d{8}_\d{6}(?:_\d{6})?\.json")
 LOG_DIR = os.path.join(BASE_DIR, "logs")
 SIBLING_BACKUP_DIR = os.path.join(os.path.dirname(BASE_DIR), "娱乐档案_备份")
 LIB_PATH = os.path.join(DATA_DIR, "library.json")
@@ -97,7 +103,6 @@ IMAGE_CACHE_DIR = os.path.join(DATA_DIR, "image_cache")
 MEDIA_STAGING_DIR = os.path.join(DATA_DIR, "素材暂存区")
 MEDIA_LAYOUT_PATH = os.path.join(DATA_DIR, "media-layout")
 MEDIA_GRACE_SECONDS = 24 * 60 * 60
-LIB_VERSION = 2
 DAILY_KEEP = 15
 PORT = int(os.environ.get("GRDAG_PORT", "8777"))
 
@@ -193,6 +198,7 @@ SERIES_STATUS_LABELS = {"not_started": "未开始", "planned": "计划中", "act
                         "completed": "全系列完成", "paused": "搁置", "dropped": "多数弃坑"}
 
 CATEGORY_ALIASES = {
+    **{key: key for key in CATEGORIES},
     "动漫": "anime", "动画": "anime", "番剧": "anime", "番": "anime", "动画片": "anime",
     "漫画": "manga",
     "游戏": "game", "主机游戏": "game", "单机": "game",
@@ -228,24 +234,133 @@ def parse_date_loose(value):
     s = str(value or "").strip()
     if not s:
         return ""
-    s = s.replace("年", "-").replace("月", "-").replace("日", "").replace("/", "-").replace(".", "-").strip()
-    m = re.match(r"^(\d{4})(?:-(\d{1,2}))?(?:-(\d{1,2}))?", s)
-    if not m:
+    parts = re.fullmatch(r"(\d{4})(?:[-/.](\d{1,2})(?:[-/.](\d{1,2}))?)?", s)
+    if not parts:
+        parts = re.fullmatch(r"(\d{4})年(?:(\d{1,2})月(?:(\d{1,2})日?)?)?", s)
+    try:
+        if parts:
+            year, month, day = parts.groups()
+            return datetime(int(year), int(month or 1), int(day or 1)).date().isoformat()
+        if re.match(r"^\d{4}-\d{2}-\d{2}[T ]", s):
+            return datetime.fromisoformat(s).date().isoformat()
+    except ValueError:
         return ""
-    y = int(m.group(1))
-    mo = min(12, max(1, int(m.group(2) or 1)))
-    d = min(31, max(1, int(m.group(3) or 1)))
-    return f"{y:04d}-{mo:02d}-{d:02d}"
+    return ""
+
+
+def record_date(value, title):
+    if value is None or not str(value).strip():
+        return ""
+    date = parse_date_loose(value)
+    if not date:
+        raise ValueError(f"《{title}》的经历日期无效「{value}」，请修正或留空后重试")
+    return date
 
 
 def status_from_label(label, category):
     t = str(label or "").strip()
     if not t:
         return None
+    if t in STATUS_ORDER:
+        return t
     for k, v in STATUS_LABELS.get(category, {}).items():
         if v == t:
             return k
     return STATUS_ALIASES.get(t)
+
+
+def rating_score(value, *, strict=False):
+    """统一半分步进。TMDB 初评越界须报错，普通评分沿用上下限。"""
+    if isinstance(value, bool):
+        raise ValueError("分数格式不正确")
+    try:
+        number = float(value)
+        score = round(number * 2) / 2
+    except (TypeError, ValueError, OverflowError) as e:
+        raise ValueError("分数格式不正确") from e
+    if strict and not 0 <= number <= 10:
+        raise ValueError("初始评分超出范围")
+    return max(0, min(10, score))
+
+
+def optional_score(value):
+    # 手动录入和旧记录允许只录入资料，跳过缺失或无法识别的初评。
+    if value in (None, ""):
+        return None
+    try:
+        return rating_score(value)
+    except ValueError:
+        return None
+
+
+def record_rating(item, score, reason):
+    previous = item.get("rating")
+    if previous is not None and abs(previous - score) < 1e-9:
+        return False
+    if not isinstance(reason, str):
+        raise ValueError("评分理由必须是文本")
+    item["rating"] = score
+    item["ratingHistory"].append({"at": now_iso(), "score": score, "prev": previous, "reason": reason.strip()})
+    return True
+
+
+def make_experience(date, status, content, *, series=False, images=None):
+    if content is None:
+        content = ""
+    if not isinstance(content, str):
+        raise ValueError("经历内容必须是文本")
+    record = {"id": new_id("se_" if series else "e_"), "createdAt": now_iso(),
+              "date": date, "status": status, "content": content.strip()}
+    if images:
+        record["imageUrls"] = images
+    return record
+
+
+def add_experience(item, body, *, series):
+    status = body.get("status") or ("" if series else "active")
+    if status and status not in STATUS_ORDER:
+        raise ValueError("状态不合法")
+    images = [] if series else experience_image_urls(body.get("imageUrls", []))
+    date = record_date(body.get("date"), item.get("name" if series else "title"))
+    record = make_experience(date or datetime.now().strftime("%Y-%m-%d"), status, body.get("content"),
+                             series=series, images=images)
+    if not record["content"] and not images and not date:
+        raise ValueError("经历内容不能为空")
+    item["experiences"].append(record)
+    return {url.lstrip("/") for url in images}
+
+
+# ---------------------------------------------------------------- CSV / JSON 旧记录
+def record_tags(value):
+    if value is None:
+        return []
+    if isinstance(value, str):
+        value = re.split(r"[，,、;；]", value)
+    if not isinstance(value, list) or not all(isinstance(tag, str) for tag in value):
+        raise ValueError("标签必须是文本或文本列表")
+    return [tag.strip() for tag in value if tag.strip()]
+
+
+def record_group(groups, row, rating):
+    """同分类、同标题的多行资料取各字段首个有效值，经历保持原始顺序。"""
+    key = (row["category"], row["title"])
+    if key not in groups:
+        groups[key] = {**row, "rating": None, "experiences": [], "userFields": {}}
+    group = groups[key]
+    for field in ("originalTitle", "year", "tags", "summary"):
+        if not group[field]:
+            group[field] = row[field]
+    if group["rating"] is None:
+        group["rating"] = optional_score(rating)
+    return group
+
+
+def add_record_entry(group, date, status, content):
+    date = record_date(date, group["title"])
+    content = str(content or "").strip()
+    if date or content:
+        state = status_from_label(status, group["category"]) or "active"
+        group["experiences"].append({"date": date, "status": state, "content": content})
 
 
 def parse_records(text):
@@ -265,13 +380,12 @@ def parse_records(text):
             if not title:
                 continue
             cat = CATEGORY_ALIASES.get(str(item.get("category") or item.get("分类") or "").strip(), "book")
-            g = groups.setdefault((cat, title), {
+            g = record_group(groups, {
                 "category": cat, "title": title,
                 "originalTitle": str(item.get("originalTitle") or item.get("原名") or "").strip(),
                 "year": str(item.get("year") or item.get("年份") or "").strip(),
-                "tags": item.get("tags") or [], "summary": str(item.get("summary") or item.get("简介") or "").strip(),
-                "rating": item.get("rating"), "experiences": [], "userFields": {},
-            })
+                "tags": record_tags(item.get("tags")), "summary": str(item.get("summary") or item.get("简介") or "").strip(),
+            }, item.get("rating"))
             uf = item.get("userFields") or {}
             if isinstance(uf, dict):
                 for k, v in uf.items():
@@ -282,16 +396,9 @@ def parse_records(text):
                     if isinstance(p, dict) and str(p.get("key") or "").strip() and str(p.get("value") or "").strip():
                         g["userFields"].setdefault(str(p["key"]).strip(), str(p["value"]).strip())
             for e in (item.get("experiences") or []):
-                date = parse_date_loose(e.get("date") or "")
-                content = str(e.get("content") or "").strip()
-                st = status_from_label(e.get("status"), cat) or "active"
-                if date or content:
-                    g["experiences"].append({"date": date, "status": st, "content": content})
-            if item.get("rating") not in (None, "") and g["rating"] in (None, ""):
-                try:
-                    g["rating"] = round(float(item["rating"]) * 2) / 2
-                except Exception:
-                    pass
+                if not isinstance(e, dict):
+                    raise ValueError(f"《{title}》的经历格式不正确")
+                add_record_entry(g, e.get("date"), e.get("status"), e.get("content"))
         return list(groups.values())
 
     reader = csv.reader(io.StringIO(text))
@@ -315,28 +422,70 @@ def parse_records(text):
         if not title:
             continue
         cat = CATEGORY_ALIASES.get((rec.get("分类") or "").strip(), "book")
-        g = groups.setdefault((cat, title), {
+        g = record_group(groups, {
             "category": cat, "title": title,
             "originalTitle": rec.get("原名") or "",
             "year": rec.get("年份") or "",
-            "tags": [t.strip() for t in re.split(r"[，,、;；]", rec.get("标签") or "") if t.strip()],
+            "tags": record_tags(rec.get("标签")),
             "summary": rec.get("简介") or "",
-            "rating": None,
-            "experiences": [], "userFields": {},
-        })
+        }, rec.get("评分"))
         for k, v in extras.items():
             g["userFields"].setdefault(k, v)
-        if rec.get("评分") and g["rating"] in (None, ""):
-            try:
-                g["rating"] = round(float(rec["评分"]) * 2) / 2
-            except Exception:
-                pass
-        date = parse_date_loose(rec.get("经历日期"))
-        content = (rec.get("经历内容") or "").strip()
-        st = status_from_label(rec.get("经历状态"), cat)
-        if date or content:
-            g["experiences"].append({"date": date, "status": st or "active", "content": content})
+        add_record_entry(g, rec.get("经历日期"), rec.get("经历状态"), rec.get("经历内容"))
     return list(groups.values())
+
+
+def merge_record_group(work, group):
+    changed = False
+    for field in ("originalTitle", "year", "summary", "tags"):
+        if not work.get(field) and group[field]:
+            work[field] = group[field]
+            changed = True
+    keys = {field.get("key") for field in work["userFields"]}
+    for key, value in group["userFields"].items():
+        if key not in keys:
+            work["userFields"].append({"key": key, "value": value})
+            changed = True
+    if work.get("rating") is None and group["rating"] is not None:
+        record_rating(work, group["rating"], "导入初评")
+        changed = True
+    seen = {(e.get("date") or "", (e.get("content") or "").strip(), e.get("status") or "active")
+            for e in work["experiences"]}
+    added = 0
+    for entry in group["experiences"]:
+        key = (entry["date"], entry["content"], entry["status"])
+        if key not in seen:
+            work["experiences"].append(make_experience(**entry))
+            seen.add(key)
+            added += 1
+    return changed or added > 0, added
+
+
+def import_records(lib, groups):
+    """调用方持有档案锁。匹配同名作品时沿用档案中的第一条，整批最多提交一次。"""
+    index = {}
+    for work in lib["works"]:
+        index.setdefault((work.get("category"), work["title"].strip()), work)
+    created = updated = added = 0
+    for group in groups:
+        key = (group["category"], group["title"])
+        work = index.get(key)
+        is_new = work is None
+        if is_new:
+            work = normalize_work({"category": group["category"], "title": group["title"],
+                                   "source": {"name": "manual", "label": "导入"}})
+            lib["works"].append(work)
+            index[key] = work
+            created += 1
+        changed, count = merge_record_group(work, group)
+        added += count
+        if changed and not is_new:
+            updated += 1
+            work["updatedAt"] = now_iso()
+    if created or updated:
+        save_library(lib, media_keys=set())
+    return {"ok": True, "created": created, "updated": updated, "experiences": added, "works": len(lib["works"])}
+
 
 _lock = threading.Lock()
 _media_lock = threading.RLock()
@@ -357,22 +506,33 @@ def ensure_dirs():
         os.makedirs(d, exist_ok=True)
 
 
-def atomic_write_bytes(path, data):
-    """临时文件 + fsync + 原子替换：中途断电/异常只会留下 .tmp，绝不会毁掉原文件。"""
-    tmp = f"{path}.tmp-{uuid.uuid4().hex[:8]}"
+@contextmanager
+def atomic_output(path):
+    """在同一目录写完并同步临时文件后，再原子替换目标。"""
+    temp = tempfile.NamedTemporaryFile(mode="wb", dir=os.path.dirname(path),
+                                       prefix=os.path.basename(path) + ".tmp-", delete=False)
     try:
-        with open(tmp, "wb") as f:
-            f.write(data)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, path)
+        with temp as output:
+            yield output
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(temp.name, path)
     except Exception:
         try:
-            if os.path.exists(tmp):
-                os.remove(tmp)
-        except Exception:
-            pass
+            os.remove(temp.name)
+        except OSError as e:
+            log_event("storage", "remove-temp", "fail", str(e), logging.WARNING)
         raise
+
+
+def atomic_write_bytes(path, data):
+    with atomic_output(path) as output:
+        output.write(data)
+
+
+def file_revision(path):
+    info = os.stat(path)
+    return f"{info.st_ino}:{info.st_mtime_ns}:{info.st_size}"
 
 
 def strip_html(s):
@@ -394,153 +554,335 @@ def to_text(v):
     return str(v)
 
 
-# ---------------------------------------------------------------- 存储层
+# ---------------------------------------------------------------- 档案格式
+LIB_VERSION = 2
+
+
+def default_settings():
+    return {"proxy": "auto", "proxy_port": "7897", "backup_keep": 30,
+            "immersive_background_interval": 12, "immersive_background_order": "ordered",
+            "work_detail_layout": "card", "home_hidden_work_ids": []}
+
+
 def default_library():
-    return {"version": LIB_VERSION, "works": [], "series": [],
-            "settings": {"proxy": "auto", "proxy_port": "7897", "backup_keep": 30,
-                         "immersive_background_interval": 12, "immersive_background_order": "ordered",
-                         "work_detail_layout": "card",
-                         "home_hidden_work_ids": []}}
+    return {"version": LIB_VERSION, "works": [], "series": [], "settings": default_settings()}
+
+
+def positive_integer(value, error):
+    if isinstance(value, str) and value.isascii() and value.isdecimal():
+        value = int(value)
+    if type(value) is not int or value < 1:
+        raise ValueError(error)
+    return value
+
+
+def library_version(lib):
+    """早期档案可以缺版本或用十进制字符串存储版本号。"""
+    version = positive_integer(lib.get("version", LIB_VERSION), "档案版本格式不正确")
+    if version > LIB_VERSION:
+        raise ValueError(f"档案版本 {version} 比当前程序支持的 {LIB_VERSION} 新")
+    return version
+
+
+def check_settings(settings):
+    if not isinstance(settings, dict):
+        raise ValueError("settings 格式不正确")
+    if not isinstance(settings.get("proxy", "auto"), str):
+        raise ValueError("proxy 格式不正确")
+
+
+def check_item_id(ident):
+    if not isinstance(ident, str) or not ident or ident != ident.strip():
+        raise ValueError("缺少有效 id")
+
+
+def check_series_links(links):
+    if not isinstance(links, list):
+        raise ValueError("seriesLinks 不是列表")
+    for link in links:
+        if not isinstance(link, dict) or not isinstance(link.get("id"), str) or not link["id"].strip():
+            raise ValueError("系列关联缺少 id")
+
+
+def check_score(value):
+    if value is not None and (type(value) not in (float, int) or not 0 <= value <= 10):
+        raise ValueError("评分必须是 0 到 10 的数字")
+
+
+def check_library_item(item, collection):
+    """检查视图和局部编辑会直接访问的结构，保留缺省字段和无编号的旧经历。"""
+    if not isinstance(item, dict):
+        raise ValueError("格式不正确")
+    check_item_id(item.get("id"))
+    check_score(item.get("rating"))
+    if not isinstance(item.get("cover", ""), str):
+        raise ValueError("cover 必须是文本")
+    history = item.get("ratingHistory", [])
+    if not isinstance(history, list):
+        raise ValueError("ratingHistory 不是列表")
+    for record in history:
+        if (not isinstance(record, dict) or not isinstance(record.get("at", ""), str)
+                or not isinstance(record.get("date", ""), str)):
+            raise ValueError("评分记录格式不正确")
+    entries = item.get("experiences", [])
+    if not isinstance(entries, list):
+        raise ValueError("experiences 不是列表")
+    for entry in entries:
+        if (not isinstance(entry, dict) or not isinstance(entry.get("id", ""), str)
+                or not isinstance(entry.get("date", ""), str) or not isinstance(entry.get("createdAt", ""), str)):
+            raise ValueError("经历格式不正确")
+    if collection == "works":
+        if not isinstance(item.get("category", ""), str) or not isinstance(item.get("title", ""), str):
+            raise ValueError("作品分类和标题必须是文本")
+        check_series_links(item.get("seriesLinks", []))
+    else:
+        if not isinstance(item.get("kind", ""), str):
+            raise ValueError("系列类型必须是文本")
+        order = item.get("memberOrder", [])
+        if not isinstance(order, list) or not all(isinstance(wid, str) for wid in order):
+            raise ValueError("memberOrder 列表格式不正确")
 
 
 def check_library(lib):
-    """只做结构检查，不改内容。结构不对就抛 ValueError（由调用方决定怎么处理）。"""
+    """只读检查。备份导入另行校验可编辑字段、重复 ID 和素材。"""
     if not isinstance(lib, dict):
         raise ValueError("顶层不是 JSON 对象")
-    works = lib.get("works")
-    if not isinstance(works, list):
+    if not isinstance(lib.get("works"), list):
         raise ValueError("缺少 works 列表")
     if not isinstance(lib.get("series", []), list):
         raise ValueError("series 不是列表")
-    ver = lib.get("version")
-    if isinstance(ver, int) and ver > LIB_VERSION:
-        raise ValueError(f"档案版本 {ver} 比当前程序支持的 {LIB_VERSION} 新")
-    if works:
-        usable = [w for w in works if isinstance(w, dict) and str(w.get("id") or "").strip()]
-        if not usable:
-            raise ValueError("works 里没有任何带 id 的作品")
+    library_version(lib)
+    check_settings(lib.get("settings", {}))
+    for key in ("works", "series"):
+        for index, item in enumerate(lib.get(key, []), 1):
+            try:
+                check_library_item(item, key)
+            except ValueError as error:
+                raise ValueError(f"{key} 第 {index} 条：{error}") from error
+
+
+def fill_item_defaults(item):
+    item.setdefault("rating", None)
+    item.setdefault("ratingHistory", [])
+    item.setdefault("experiences", [])
 
 
 def fill_library_defaults(lib):
-    """补齐前端依赖的字段，只补空的，不覆盖已有内容，也不发起网络请求。"""
-    lib.setdefault("settings", {})
-    for k, v in default_library()["settings"].items():
-        lib["settings"].setdefault(k, v)
-    lib.setdefault("series", [])
-    lib["version"] = int(lib.get("version") or LIB_VERSION)
-    for w in lib["works"]:
-        if not isinstance(w, dict):
-            continue
-        w.setdefault("title", "")
-        w.setdefault("tags", [])
-        w.setdefault("aliases", [])
-        w.setdefault("creators", [])
-        w.setdefault("infobox", [])
-        w.setdefault("userFields", [])
-        w.setdefault("seriesLinks", [])
-        w.setdefault("rating", None)
-        w.setdefault("ratingHistory", [])
-        w.setdefault("experiences", [])
-    for s in lib["series"]:
-        if not isinstance(s, dict):
-            continue
-        s.setdefault("rating", None)
-        s.setdefault("ratingHistory", [])
-        s.setdefault("experiences", [])
+    """为已校验的档案补齐缺省值，只在内存中操作。"""
+    lib["version"] = library_version(lib)
+    settings = lib.setdefault("settings", {})
+    for key, value in default_settings().items():
+        settings.setdefault(key, value)
+    for work in lib["works"]:
+        work.setdefault("title", "")
+        for key in ("tags", "aliases", "creators", "infobox", "userFields", "seriesLinks"):
+            work.setdefault(key, [])
+        fill_item_defaults(work)
+    for series in lib.setdefault("series", []):
+        fill_item_defaults(series)
+    return lib
+
+
+# ---------------------------------------------------------------- 存储层
+def library_revision():
+    return file_revision(LIB_PATH)
+
+
+def read_library_file(path):
+    """只读解析及结构检查。原始内容用于回读核对和素材引用扫描。"""
+    with open(path, "r", encoding="utf-8") as f:
+        lib = json.load(f)
+    check_library(lib)
     return lib
 
 
 def load_library():
-    """读取主档案。
-
-    - 文件不存在：首次运行，允许创建空档案。
-    - 文件存在但解析失败/结构不对：抛 LibraryCorrupt，原文件一个字节都不动。
-    """
-    if os.path.exists(LIB_PATH):
-        try:
-            with open(LIB_PATH, "r", encoding="utf-8") as f:
-                lib = json.load(f)
-        except Exception as e:
-            log_event("storage", "load", "corrupt", f"{type(e).__name__}: {e}", logging.ERROR)
-            raise LibraryCorrupt("主档案无法解析", f"{type(e).__name__}: {e}")
-        try:
-            check_library(lib)
-        except ValueError as e:
-            log_event("storage", "load", "corrupt", str(e), logging.ERROR)
-            raise LibraryCorrupt("主档案结构异常", str(e))
-        return fill_library_defaults(lib)
-    lib = default_library()
-    write_library(lib)
-    log_event("storage", "create", "ok", "首次运行，已创建空档案")
-    return lib
+    """只有首次运行允许创建空档案。已存在的文件读取失败时保留原件。"""
+    try:
+        return fill_library_defaults(read_library_file(LIB_PATH))
+    except FileNotFoundError:
+        lib = default_library()
+        write_library(lib)
+        log_event("storage", "create", "ok", "首次运行，已创建空档案")
+        return lib
+    except Exception as e:
+        detail = f"{type(e).__name__}: {e}"
+        reason = "主档案结构异常" if type(e) is ValueError else "主档案无法解析"
+        log_event("storage", "load", "corrupt", detail, logging.ERROR)
+        raise LibraryCorrupt(reason, detail) from e
 
 
 def library_health():
-    """给 /api/bootstrap 用的只读体检结果：normal / corrupt / missing。"""
-    if not os.path.exists(LIB_PATH):
+    """备份预览和损坏恢复使用的只读体检结果：normal / corrupt / missing。"""
+    try:
+        lib = read_library_file(LIB_PATH)
+        return {"state": "normal", "works": len(lib["works"]), "series": len(lib.get("series", []))}
+    except FileNotFoundError:
         return {"state": "missing"}
-    try:
-        with open(LIB_PATH, "r", encoding="utf-8") as f:
-            lib = json.load(f)
-        check_library(lib)
-        return {"state": "normal", "works": len(lib.get("works") or []),
-                "series": len(lib.get("series") or [])}
     except Exception as e:
-        try:
-            size = os.path.getsize(LIB_PATH)
-            mtime = datetime.fromtimestamp(os.path.getmtime(LIB_PATH)).strftime("%Y-%m-%d %H:%M:%S")
-        except Exception:
-            size, mtime = 0, ""
-        return {"state": "corrupt", "reason": str(e), "size": size, "mtime": mtime,
-                "error_detail": f"{type(e).__name__}: {e}"}
+        return corrupt_library_info(e)
 
 
-def snapshot_library(keep):
-    """写前快照（撤销也依赖它）。文件名带微秒，避免同秒多次写入互相覆盖。"""
-    if not os.path.exists(LIB_PATH):
-        return None
-    ensure_dirs()
-    stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-    dst = os.path.join(BACKUP_DIR, f"library_{stamp}.json")
+def corrupt_library_info(error):
     try:
-        with open(LIB_PATH, "rb") as f:
-            raw = f.read()
-        atomic_write_bytes(dst, raw)
-    except Exception as e:
-        log_event("backup", "snapshot", "fail", f"{type(e).__name__}: {e}", logging.WARNING)
+        info = os.stat(LIB_PATH)
+        size = info.st_size
+        mtime = datetime.fromtimestamp(info.st_mtime).strftime("%Y-%m-%d %H:%M:%S")
+    except (OSError, OverflowError, ValueError):
+        size, mtime = 0, ""
+    return {"state": "corrupt", "reason": str(error), "size": size, "mtime": mtime,
+            "error_detail": f"{type(error).__name__}: {error}"}
+
+
+# ---------------------------------------------------------------- 快照命名与保留
+def snapshot_time(name):
+    """文件名已匹配快照格式。无效的日历日期留给用户手动处理。"""
+    stamp = name.partition("_")[2].removesuffix(".json")
+    date, _, clock = stamp.partition("_")
+    if clock:
+        # 秒级和微秒级旧文件名都转成 Python 3.9 可直接解析的 ISO 格式。
+        seconds = clock[4:].replace("_", ".")
+        stamp = f"{date[:4]}-{date[4:6]}-{date[6:]}T{clock[:2]}:{clock[2:4]}:{seconds}"
+    try:
+        return datetime.fromisoformat(stamp)
+    except ValueError:
         return None
-    files = sorted(f for f in os.listdir(BACKUP_DIR)
-                   if re.fullmatch(r"library_\d{8}_\d{6}(?:_\d{6})?\.json", f))
-    while len(files) > max(1, int(keep or 30)):
+
+
+def snapshot_names(folder, pattern):
+    with os.scandir(folder) as entries:
+        return [entry.name for entry in entries
+                if pattern.fullmatch(entry.name) and entry.is_file(follow_symlinks=False)
+                and snapshot_time(entry.name) is not None]
+
+
+def all_write_snapshots():
+    return sorted(snapshot_names(BACKUP_DIR, WRITE_SNAPSHOT))
+
+
+def undo_boundary():
+    try:
+        return set(Path(UNDO_BOUNDARY).read_text(encoding="utf-8").splitlines())
+    except FileNotFoundError:
+        return set()
+
+
+def snapshot_path(folder, prefix):
+    """调用方持有档案锁。让写前快照的文件名顺序与提交顺序一致，兼容旧秒级文件名。"""
+    stamp = datetime.now()
+    pattern = "%Y%m%d_%H%M%S_%f"
+    excluded = set()
+    if folder == BACKUP_DIR:
+        excluded = undo_boundary()
+        latest = max(snapshot_names(folder, WRITE_SNAPSHOT), default="")
+        if latest:
+            stamp = max(stamp, snapshot_time(latest) + timedelta(microseconds=1))
+    while True:
+        name = f"{prefix}_{stamp.strftime(pattern)}.json"
+        path = os.path.join(folder, name)
+        if name not in excluded and not os.path.lexists(path):
+            return path
+        stamp += timedelta(microseconds=1)
+
+
+def copy_snapshot(folder, prefix, operation):
+    # 包括损坏主档案的安全快照，必须逐字节保留原件。
+    try:
+        ensure_dirs()
+        path = snapshot_path(folder, prefix)
+        atomic_write_bytes(path, Path(LIB_PATH).read_bytes())
+        log_event("backup", operation, "ok", os.path.basename(path))
+        return path
+    except Exception as e:
+        log_event("backup", operation, "fail", f"{type(e).__name__}: {e}", logging.ERROR)
+        return None
+
+
+def snapshot_library(keep, *, defer_cleanup=False):
+    path = copy_snapshot(BACKUP_DIR, "library", "snapshot")
+    if path and not defer_cleanup:
+        cleanup_write_snapshots(keep)
+    return path
+
+
+def snapshot_before_restore(tag="恢复"):
+    """恢复和撤销的安全快照独立保留。"""
+    return copy_snapshot(PRE_RESTORE_DIR, f"{tag}前", "pre-restore")
+
+
+def trim_snapshots(folder, names, keep):
+    limit = max(1, int(keep))
+    for name in names[:-limit]:
+        os.remove(os.path.join(folder, name))
+
+
+def cleanup_write_snapshots(keep):
+    try:
+        trim_snapshots(BACKUP_DIR, all_write_snapshots(), keep or 30)
+    except (OSError, TypeError, ValueError, OverflowError) as e:
+        log_event("backup", "cleanup-write", "fail", str(e), logging.WARNING)
+
+
+@contextmanager
+def pending_snapshot(lib, previous):
+    """调用方持有档案锁。提交成功后再淘汰旧快照，失败时只清理本次多出的快照。"""
+    keep = lib.get("settings", {}).get("backup_keep", 30)
+    path = snapshot_library(keep, defer_cleanup=True)
+    if not path:
+        raise OSError("无法创建写前快照，已取消保存，请检查磁盘空间和备份目录")
+    try:
+        yield
+    except Exception:
         try:
-            os.remove(os.path.join(BACKUP_DIR, files.pop(0)))
-        except Exception:
-            break
-    log_event("backup", "snapshot", "ok", os.path.basename(dst))
-    return dst
+            if library_revision() == previous:
+                os.remove(path)
+        except OSError as e:
+            log_event("backup", "snapshot-rollback", "fail", str(e), logging.WARNING)
+        raise
+    cleanup_write_snapshots(keep)
 
 
-def write_library(lib):
+def write_library(lib, *, media_keys=None):
     ensure_dirs()
-    raw = json.dumps(lib, ensure_ascii=False, indent=1).encode("utf-8")
+    # 主档案按字段换行，使用标准库的快速编码路径。导出文件单独保留层级缩进。
+    raw = json.dumps(lib, ensure_ascii=False, separators=(",\n", ": ")).encode("utf-8")
     atomic_write_bytes(LIB_PATH, raw)
-    if os.path.isfile(MEDIA_LAYOUT_PATH):
-        try:
+    organize_saved_media(lib, media_keys)
+
+
+def organize_saved_media(lib, media_keys):
+    # 主档案已提交。素材整理失败可稍后重试，不能让导入流程误删已被引用的文件。
+    if media_keys is not None and not media_keys:
+        return
+    try:
+        if os.path.isfile(MEDIA_LAYOUT_PATH):
             with _media_lock:
-                result = relocate_media(media_relocation_plan(lib))
+                result = relocate_media(media_relocation_plan(lib, media_keys))
             if result["skipped"]:
                 log_event("media", "organize", "partial", f"skipped={len(result['skipped'])}", logging.WARNING)
-        except (OSError, ValueError) as e:
-            log_event("media", "organize", "fail", str(e), logging.WARNING)
+    except Exception as e:
+        log_event("media", "organize", "fail", f"{type(e).__name__}: {e}", logging.WARNING)
 
 
-def save_library(lib, snapshot=True):
+def save_library(lib, snapshot=True, *, media_keys=None, staged_media=None):
     ensure_dirs()
-    if snapshot:
-        snapshot_library(lib.get("settings", {}).get("backup_keep", 30))
-    write_library(lib)
+    try:
+        previous = library_revision()
+    except FileNotFoundError:
+        previous = None
+    with (pending_snapshot(lib, previous) if snapshot and previous else nullcontext()):
+        # 写入失败时先撤回本次补入的素材，提交成功后再清理旧快照和读取版本。
+        with (staged_media if staged_media is not None else nullcontext()):
+            write_library(lib, media_keys=media_keys)
     log_event("storage", "save", "ok", f"works={len(lib.get('works') or [])}")
     ensure_daily_backup()
+    try:
+        revision = library_revision()
+    except OSError as e:
+        # 已原子替换成功，缺少版本时前端会重新读取完整档案。
+        log_event("storage", "revision", "fail", str(e), logging.WARNING)
+        revision = None
+    return {"baseRevision": previous, "revision": revision}
 
 
 # ---------------------------------------------------------------- 自动备份（每日 15 天）
@@ -549,13 +891,12 @@ def daily_backup_path(day=None):
     return os.path.join(DAILY_BACKUP_DIR, f"library_{name}.json")
 
 
-def cleanup_daily(keep=DAILY_KEEP):
-    """只清理「每日自动备份」目录，写前快照/恢复前快照/手动导出都不动。"""
+def cleanup_daily(keep=DAILY_KEEP, *, current=None):
+    """时钟回拨时，刚成功写入的当日备份也要留在保留范围内。"""
     try:
-        files = sorted(f for f in os.listdir(DAILY_BACKUP_DIR)
-                       if re.fullmatch(r"library_\d{4}-\d{2}-\d{2}\.json", f))
-        while len(files) > max(1, int(keep)):
-            os.remove(os.path.join(DAILY_BACKUP_DIR, files.pop(0)))
+        names = snapshot_names(DAILY_BACKUP_DIR, DAILY_SNAPSHOT)
+        names.sort(key=lambda name: (name == current, name))
+        trim_snapshots(DAILY_BACKUP_DIR, names, keep)
     except Exception as e:
         log_event("backup", "cleanup", "fail", f"{type(e).__name__}: {e}", logging.WARNING)
 
@@ -569,44 +910,43 @@ def ensure_daily_backup(force=False):
         dst = daily_backup_path()
         if os.path.exists(dst) and not force:
             return dst
-        with open(LIB_PATH, "rb") as f:
-            raw = f.read()
-        json.loads(raw.decode("utf-8"))          # 只备份能解析的内容
+        raw = Path(LIB_PATH).read_bytes()
+        check_library(json.loads(raw.decode("utf-8")))
         atomic_write_bytes(dst, raw)
         log_event("backup", "daily", "ok", os.path.basename(dst))
-        cleanup_daily()
+        cleanup_daily(current=os.path.basename(dst))
         return dst
     except Exception as e:
         log_event("backup", "daily", "fail", f"{type(e).__name__}: {e}", logging.WARNING)
         return None
 
 
-def snapshot_before_restore(tag="恢复"):
-    """恢复/撤销前的安全快照，独立目录，不参与自动清理。失败返回 None。"""
-    if not os.path.exists(LIB_PATH):
-        return None
-    try:
-        ensure_dirs()
-        stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-        dst = os.path.join(PRE_RESTORE_DIR, f"{tag}前_{stamp}.json")
-        with open(LIB_PATH, "rb") as f:
-            raw = f.read()
-        atomic_write_bytes(dst, raw)
-        log_event("backup", "pre-restore", "ok", os.path.basename(dst))
-        return dst
-    except Exception as e:
-        log_event("backup", "pre-restore", "fail", f"{type(e).__name__}: {e}", logging.ERROR)
-        return None
+def reset_undo_history():
+    # 快照仍按原有规则保留，可手动恢复。按文件名记录边界，兼容系统时钟回拨。
+    names = all_write_snapshots()
+    if names:
+        atomic_write_bytes(UNDO_BOUNDARY, "\n".join(names).encode("utf-8"))
 
 
 def write_snapshots():
-    """写前快照列表（按时间升序），撤销就是逐步回退它们。"""
+    """只返回上次成功恢复或新建空档案之后可连续撤销的快照。"""
     try:
-        files = [f for f in os.listdir(BACKUP_DIR)
-                 if re.fullmatch(r"library_\d{8}_\d{6}(?:_\d{6})?\.json", f)]
-    except Exception:
+        names = all_write_snapshots()
+        excluded = undo_boundary()
+        return [name for name in names if name not in excluded]
+    except (OSError, UnicodeError):
         return []
-    return sorted(files)
+
+
+def managed_snapshots():
+    """只处理应用生成的四类快照，保留手工文件和素材整理包。"""
+    for folder, pattern in ((BACKUP_DIR, WRITE_SNAPSHOT), (DAILY_BACKUP_DIR, DAILY_SNAPSHOT),
+                            (PRE_RESTORE_DIR, SAFETY_SNAPSHOT), (UNDO_USED_DIR, WRITE_SNAPSHOT)):
+        if media_directory(folder):
+            for name in snapshot_names(folder, pattern):
+                path = os.path.join(folder, name)
+                if media_file_info(path):
+                    yield path
 
 
 # ---------------------------------------------------------------- 备份清单 / 校验
@@ -617,27 +957,34 @@ BACKUP_KINDS = {
 }
 
 
-def list_backups(limit=60):
-    """三类备份的摘要清单；只读目录，不解析内容，坏了也能列出。"""
+def list_backups(limit=60, *, strict=False):
+    """只读三类目录和文件属性。首页允许部分目录暂时不可读，手动刷新时报告失败。"""
     items = []
     for kind, (folder, label) in BACKUP_KINDS.items():
         try:
-            names = os.listdir(folder)
-        except Exception:
+            with os.scandir(folder) as entries:
+                for entry in entries:
+                    if not entry.name.endswith(".json"):
+                        continue
+                    try:
+                        info = entry.stat()
+                    except FileNotFoundError:
+                        continue
+                    except OSError:
+                        if strict:
+                            raise
+                        continue
+                    if stat.S_ISREG(info.st_mode):
+                        items.append((info.st_mtime_ns, entry.name, kind, label, info.st_size))
+        except FileNotFoundError:
             continue
-        for name in names:
-            if not name.endswith(".json") or not os.path.isfile(os.path.join(folder, name)):
-                continue
-            try:
-                st = os.stat(os.path.join(folder, name))
-            except Exception:
-                continue
-            items.append({
-                "name": name, "kind": kind, "label": label, "size": st.st_size,
-                "time": datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M:%S"),
-            })
-    items.sort(key=lambda x: (x["time"], x["name"]), reverse=True)
-    return items[:limit]
+        except OSError:
+            if strict:
+                raise
+    items.sort(reverse=True)
+    return [{"time": datetime.fromtimestamp(mtime / 1e9).strftime("%Y-%m-%d %H:%M:%S"),
+             "name": name, "kind": kind, "label": label, "size": size}
+            for mtime, name, kind, label, size in items[:limit]]
 
 
 def resolve_backup(kind, name):
@@ -652,15 +999,88 @@ def resolve_backup(kind, name):
     return path
 
 
+def check_backup_item(item):
+    """校验编辑、排序和统计依赖的字段，兼容缺省字段和旧版单图背景。"""
+    def check_list(record, key, element_type):
+        values = record.get(key, [])
+        if not isinstance(values, list) or not all(isinstance(v, element_type) for v in values):
+            raise ValueError(f"{key} 列表格式不正确")
+        return values
+
+    def check_text(record, *keys):
+        for key in keys:
+            if key in record and not isinstance(record[key], str):
+                raise ValueError(f"{key} 必须是文本")
+
+    if type(item.get("year")) is int:
+        item["year"] = str(item["year"])
+    check_text(item, "title", "name", "originalTitle", "category", "kind", "year", "cover",
+               "summary", "note", "createdAt", "updatedAt")
+    if not isinstance(item.get("source", {}), dict):
+        raise ValueError("source 格式不正确")
+    for key in ("tags", "aliases", "memberOrder", "immersiveBackgroundUrls"):
+        check_list(item, key, str)
+    for creator in check_list(item, "creators", dict):
+        check_text(creator, "name", "role")
+    for key in ("infobox", "userFields"):
+        for field in check_list(item, key, dict):
+            check_text(field, "key")
+    links = item.get("seriesLinks", [])
+    check_series_links(links)
+    for link in links:
+        check_text(link, "role")
+    check_score(item.get("rating"))
+    for entry in check_list(item, "ratingHistory", dict):
+        check_text(entry, "date", "at", "reason")
+        check_score(entry.get("score"))
+        check_score(entry.get("prev"))
+    for entry in check_list(item, "experiences", dict):
+        check_text(entry, "id", "date", "createdAt", "content", "status")
+        check_list(entry, "imageUrls", str)
+    apply_immersive_background(item, item)
+    apply_bgm(item, item)
+
+
+def validate_backup(data, *, merge=False, allow_duplicate_works=False):
+    if not isinstance(data, dict) or not isinstance(data.get("works"), list):
+        raise ValueError("备份文件缺少 works 列表")
+    data["version"] = library_version(data)
+    settings = data.get("settings", {})
+    check_settings(settings)
+    if "backup_keep" in settings:
+        settings["backup_keep"] = positive_integer(settings["backup_keep"], "备份保留数量必须为正整数")
+    hidden = settings.get("home_hidden_work_ids", [])
+    if not isinstance(hidden, list) or not all(isinstance(wid, str) for wid in hidden):
+        raise ValueError("首页隐藏作品必须是字符串 ID 列表")
+    for key, prefix in (("works", "w_"), ("series", "s_")):
+        items = data.get(key, [])
+        if not isinstance(items, list):
+            raise ValueError(f"备份 {key} 必须是列表")
+        seen = set()
+        for index, item in enumerate(items, 1):
+            label = f"{key} 第 {index} 条"
+            if not isinstance(item, dict):
+                raise ValueError(f"{label} 格式不正确")
+            if merge and item.get("id") in (None, ""):
+                item["id"] = new_id(prefix)
+            ident = item.get("id")
+            try:
+                check_item_id(ident)
+                if ident in seen and not (key == "works" and allow_duplicate_works):
+                    raise ValueError(f"id 重复：{ident}")
+                seen.add(ident)
+                check_backup_item(item)
+            except ValueError as e:
+                raise ValueError(f"{label}：{e}") from e
+    # Python 的 JSON 解析器允许 NaN 和 Infinity，浏览器读取档案时会拒绝它们。
+    json.dumps(data, allow_nan=False)
+
+
 def load_backup_payload(path):
     """读取并校验备份文件，返回 (标准化档案, 统计)。不合法抛 ValueError。"""
     with open(path, "r", encoding="utf-8") as f:
         data = json.load(f)
-    try:
-        check_library(data)
-        validate_audio_bindings(data)
-    except ValueError as e:
-        raise ValueError(str(e))
+    validate_backup(data, allow_duplicate_works=True)
     lib = fill_library_defaults(data)
     seen, kept, dup = set(), [], 0
     for w in lib["works"]:
@@ -681,54 +1101,261 @@ def load_backup_payload(path):
     return lib, stats
 
 
-def extract_library_zip(raw):
-    """从备份 zip 里读 library.json，并把 covers/ 下的封面补回本地缓存。"""
-    ensure_dirs()
-    with zipfile.ZipFile(io.BytesIO(raw)) as z:
-        names = z.namelist()
-        cands = [n for n in names if n.replace("\\", "/").rstrip("/").endswith("library.json")]
-        if not cands:
-            raise RuntimeError("zip 里没有 library.json，不像是本工具的备份")
-        cands.sort(key=lambda n: n.count("/"))
-        data = json.loads(z.read(cands[0]).decode("utf-8"))
-        if not isinstance(data, dict) or not isinstance(data.get("works"), list):
-            raise RuntimeError("zip 里的 library.json 格式不正确")
-        validate_audio_bindings(data)
-        # 音频按内容寻址，先校验全部待恢复文件，避免半途遇到坏文件。
-        audio_files = {}
-        for info in z.infolist():
-            norm = info.filename.replace("\\", "/")
-            if "/audio/" not in "/" + norm:
-                continue
-            name = norm.rsplit("/", 1)[-1]
+def restore_revisions(path):
+    try:
+        main = library_revision()
+    except FileNotFoundError:
+        main = None
+    return {"library": main, "backup": file_revision(path)}
+
+
+def verify_saved_library(expected):
+    if read_library_file(LIB_PATH) != expected:
+        raise ValueError("写入后回读的档案与预期内容不一致")
+
+
+def restore_library(lib, *, undo_snapshot=None):
+    """调用方持有档案锁。回读成功后才更新撤销历史，最后整理素材。"""
+    tag = "撤销" if undo_snapshot else "恢复"
+    safety = snapshot_before_restore(tag)
+    if not safety:
+        raise OSError(f"未能创建{tag}前安全快照，已取消{tag}")
+    try:
+        write_library(lib, media_keys=set())
+    except Exception as e:
+        raise OSError(f"{tag}写入失败：{e}") from e
+    try:
+        verify_saved_library(lib)
+        if undo_snapshot:
+            target = os.path.join(UNDO_USED_DIR, os.path.basename(undo_snapshot))
+            if os.path.lexists(target):
+                target = snapshot_path(UNDO_USED_DIR, "library")
+            os.replace(undo_snapshot, target)
+        else:
+            reset_undo_history()
+    except Exception as e:
+        try:
+            atomic_write_bytes(LIB_PATH, Path(safety).read_bytes())
+        except OSError as rollback_error:
+            log_event("backup", tag, "rollback-fail", str(rollback_error), logging.CRITICAL)
+            raise OSError(f"{tag}失败，回滚也失败，请手动使用安全快照 {os.path.basename(safety)}") from rollback_error
+        raise OSError(f"{tag}失败，已回滚到{tag}前状态：{e}") from e
+    organize_saved_media(lib, None)
+    return os.path.basename(safety)
+
+
+def recover_new_start():
+    """调用方已确认主档案损坏并持有档案锁。另存原件后再重建。"""
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    corrupt_copy = os.path.join(DATA_DIR, f"library.corrupt-{stamp}.json")
+    if os.path.lexists(corrupt_copy):
+        corrupt_copy = os.path.join(DATA_DIR, f"library.corrupt-{stamp}-{uuid.uuid4().hex}.json")
+    try:
+        os.replace(LIB_PATH, corrupt_copy)
+    except Exception as e:
+        log_event("storage", "recover", "fail", f"{type(e).__name__}: {e}", logging.ERROR)
+        raise OSError(f"无法移动损坏文件，操作已取消：{e}") from e
+    try:
+        lib = default_library()
+        write_library(lib, media_keys=set())
+        verify_saved_library(lib)
+        reset_undo_history()
+    except Exception as e:
+        try:
+            os.replace(corrupt_copy, LIB_PATH)
+        except OSError as rollback_error:
+            log_event("storage", "recover", "rollback-fail", str(rollback_error), logging.CRITICAL)
+            raise OSError(f"新建和还原均失败，原件保存在 {corrupt_copy}") from rollback_error
+        raise OSError(f"新建空档案失败，已还原：{e}") from e
+    log_event("storage", "recover", "ok", f"损坏文件已保留为 {os.path.basename(corrupt_copy)}")
+    return os.path.basename(corrupt_copy)
+
+
+# ---------------------------------------------------------------- 备份导出与导入
+def write_backup_zip(output, lib, *, all_files=False, snapshots=()):
+    archived_media = {}
+    with zipfile.ZipFile(output, "w", zipfile.ZIP_STORED) as archive:
+        archive.writestr("library.json", json.dumps(lib, ensure_ascii=False, indent=1),
+                         compress_type=zipfile.ZIP_DEFLATED)
+        if all_files:
+            # 清空时只移走实际写入 ZIP 的素材。同名文件按程序读取时的目录顺序取第一份。
+            for kind in MEDIA_ROOTS:
+                paths = {}
+                for _, name, path, _ in iter_media(kind):
+                    if kind == "audio" and not re.fullmatch(MANAGED_MEDIA[kind], name):
+                        continue
+                    paths.setdefault(name, path)
+                for name, path in sorted(paths.items()):
+                    archive.write(path, kind + "/" + name)
+                archived_media[kind] = list(paths.values())
+        else:
+            add_images_to_zip(archive, lib)
+            add_audio_to_zip(archive, lib)
+        for path in snapshots:
+            archive.write(path, os.path.relpath(path, BASE_DIR), compress_type=zipfile.ZIP_DEFLATED)
+    return archived_media
+
+
+def import_zip(source, mode):
+    try:
+        with zipfile.ZipFile(source) as archive:
+            candidates = [info for info in archive.infolist()
+                          if info.filename.replace("\\", "/").split("/")[-1] == "library.json"]
+            if not candidates:
+                raise ValueError("zip 里没有 library.json")
+            entry = min(candidates, key=lambda info: info.filename.replace("\\", "/").count("/"))
+            data = json.loads(archive.read(entry).decode("utf-8-sig"))
+            with _lock:
+                return import_library(data, mode, archive)
+    except (zipfile.BadZipFile, zlib.error, EOFError, RuntimeError) as e:
+        raise ValueError(f"zip 读取失败：{e}") from e
+
+
+def merge_backup(lib, data, mode):
+    """在内存中合并已校验的备份，保留本机密钥。"""
+    for key in ("works", "series"):
+        incoming = data.get(key, [])
+        if mode == "replace":
+            lib[key] = incoming
+        else:
+            existing = {item["id"]: item for item in lib[key]}
+            existing.update((item["id"], item) for item in incoming)
+            lib[key] = list(existing.values())
+    lib["settings"].update({k: v for k, v in data.get("settings", {}).items() if k != "deepseek_key"})
+    return fill_library_defaults(lib)
+
+
+@contextmanager
+def import_media(archive, counts):
+    """持有素材锁直到主档案提交。读包或写入中断时，只回收此次新建的文件。"""
+    added = []
+    with _media_lock:
+        try:
+            for kind, name, info in backup_media(archive):
+                path = restore_media_entry(archive, info, kind, name)
+                if path:
+                    added.append(path)
+                    counts[kind] += 1
+            yield
+        except Exception:
+            for path in added:
+                try:
+                    os.remove(path)
+                except OSError as e:
+                    log_event("backup", "import-rollback", "fail", str(e), logging.ERROR)
+            raise
+
+
+def import_library(data, mode, archive=None):
+    """调用方持有档案锁。校验、合并完成后才开始写入。"""
+    if mode not in ("merge", "replace"):
+        raise ValueError("导入方式不正确")
+    validate_backup(data, merge=mode == "merge")
+    lib = merge_backup(load_library(), data, mode)
+    counts = {"covers": 0, "audio": 0}
+    staged_media = import_media(archive, counts) if archive is not None else None
+    save_library(lib, staged_media=staged_media)
+    return {"ok": True, "count": len(lib["works"]), **counts}
+
+
+def backup_media(archive):
+    for info in archive.infolist():
+        *folders, name = info.filename.replace("\\", "/").split("/")
+        if not name:
+            continue
+        if "audio" in folders:
             if not re.fullmatch(r"[a-f0-9]{64}\.mp3", name) or info.file_size > AUDIO_LIMIT:
                 raise ValueError("备份音频文件名或大小不合法")
-            payload = z.read(info)
-            if hashlib.sha256(payload).hexdigest() + ".mp3" != name or not is_mp3(payload):
+            yield "audio", name, info
+        elif "covers" in folders and info.file_size:
+            yield "covers", name, info
+
+
+def restore_media_entry(archive, info, kind, name):
+    """已有同名素材也读到结尾，确保压缩包的 CRC 和音频校验仍生效。"""
+    if not media_filename(name):
+        raise ValueError("素材文件名不合法")
+    existing = find_media(kind, name)
+    path = os.path.join(MEDIA_ROOTS[kind], name)
+    if not existing and os.path.lexists(path):
+        raise ValueError("素材位置已被占用")
+    with archive.open(info) as source:
+        digest = None
+        if kind == "audio":
+            if not is_mp3_stream(source, info.file_size):
                 raise ValueError("备份音频校验失败")
-            audio_files[name] = payload
-        restored = 0
-        for n in names:
-            norm = n.replace("\\", "/")
-            if norm.endswith("/"):
-                continue
-            parts = norm.split("/")
-            if "covers" not in parts[:-1] and parts[0] != "covers":
-                continue
-            base = os.path.basename(norm)
-            if not base or base in (".", "..") or "/" in base:
-                continue
-            payload = z.read(n)
-            if payload:
-                restored += store_media("covers", base, payload)
-        for name, payload in audio_files.items():
-            store_media("audio", name, payload)
-    return data, restored
+            source.seek(0)
+            digest = hashlib.sha256()
+        with (nullcontext() if existing else atomic_output(path)) as output:
+            while chunk := source.read(ZIP_CHUNK_SIZE):
+                if digest is not None:
+                    digest.update(chunk)
+                if output is not None:
+                    output.write(chunk)
+            if digest is not None and digest.hexdigest() + ".mp3" != name:
+                raise ValueError("备份音频校验失败")
+    return None if existing else path
+
+
+def clear_data():
+    """调用方按顺序持有档案锁和素材锁。完整备份成功后再暂存待清空的文件。"""
+    lib = load_library()
+    ensure_dirs()
+    os.makedirs(SIBLING_BACKUP_DIR, exist_ok=True)
+    stamp = datetime.now().strftime("%Y%m%d-%H%M")
+    name = f"清空前全量备份_{stamp}.zip"
+    path = os.path.join(SIBLING_BACKUP_DIR, name)
+    snapshots = list(managed_snapshots())
+    with atomic_output(path) as output:
+        archived_media = write_backup_zip(output, lib, all_files=True, snapshots=snapshots)
+    cleared = {"works": len(lib.get("works") or []), "series": len(lib.get("series") or []),
+               "covers": 0, "audio": 0, "backups": len(snapshots)}
+    newlib = default_library()
+    for k in ("proxy", "proxy_port", "backup_keep", "immersive_background_interval", "immersive_background_order", "work_detail_layout"):
+        if k in lib.get("settings", {}):
+            newlib["settings"][k] = lib["settings"][k]
+    files = list(snapshots)
+    if media_file_info(UNDO_BOUNDARY):
+        files.append(UNDO_BOUNDARY)
+    for kind, media in archived_media.items():
+        files.extend(media)
+        cleared[kind] = len(media)
+    # 先在同一磁盘暂存。若任何文件被占用或主档案提交失败，原路退回已移动的文件。
+    staging = tempfile.mkdtemp(prefix=".clear-", dir=DATA_DIR)
+    moved = []
+    try:
+        for source in files:
+            staged = os.path.join(staging, os.path.relpath(source, BASE_DIR))
+            os.makedirs(os.path.dirname(staged), exist_ok=True)
+            os.rename(source, staged)
+            moved.append((source, staged))
+        write_library(newlib, media_keys=set())
+    except Exception as error:
+        failed = 0
+        for source, staged in reversed(moved):
+            try:
+                os.rename(staged, source)
+            except OSError as rollback_error:
+                failed += 1
+                log_event("storage", "clear", "rollback-fail", str(rollback_error), logging.ERROR)
+        if failed:
+            raise OSError(f"清空失败，{failed} 个文件待还原，请检查 {staging}。完整备份保存在 {path}") from error
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+    try:
+        shutil.rmtree(staging)
+    except OSError as error:
+        log_event("storage", "clear", "cleanup-fail", str(error), logging.WARNING)
+        return {"backup": name, "backup_path": path, "cleared": cleared, "staging": staging}
+    return {"backup": name, "backup_path": path, "cleared": cleared}
 
 
 # ---------------------------------------------------------------- 网络层
 _proxy_cache = {"at": 0.0, "value": None, "source": None}
 _proxy_lock = threading.Lock()
+_proxy_settings_lock = threading.Lock()
+_proxy_settings_revision = None
+_proxy_settings = None
 PROXY_CACHE_TTL = 600
 PROXY_NEGATIVE_TTL = 30
 PROXY_PORTS = ["7897", "7890", "10808", "1080", "8888", "10809", "2080", "8118"]
@@ -766,41 +1393,102 @@ def detect_proxy(preferred_port=""):
     return None, "auto:none"
 
 
+def proxy_settings():
+    # 一次全站搜索和随后的缩略图请求共用配置。恢复、撤销和外部改档也会改变 revision。
+    global _proxy_settings_revision, _proxy_settings
+    with _proxy_settings_lock:
+        try:
+            revision = library_revision()
+        except FileNotFoundError:
+            revision = None
+        if revision is None or revision != _proxy_settings_revision:
+            settings = load_library()["settings"]
+            _proxy_settings = (settings.get("proxy"), settings.get("proxy_port"))
+            _proxy_settings_revision = revision
+        return _proxy_settings
+
+
+def proxy_state(config, port):
+    cfg = (config or "auto").strip()
+    if cfg.lower() in ("direct", "none", "off", "关闭"):
+        return None, "direct"
+    if cfg not in ("auto", ""):
+        return cfg, "manual"
+    cache = _proxy_cache.copy()
+    ttl = PROXY_CACHE_TTL if cache["value"] else PROXY_NEGATIVE_TTL
+    if cache.get("port") == port and cache["at"] and time.monotonic() - cache["at"] < ttl:
+        return cache["value"], cache["source"]
+    return None, "auto:pending"
+
+
 def resolve_proxy(force=False):
-    # 测试环境/离线排查时跳过探测，避免每次 bootstrap 固定等待
     if os.environ.get("GRDAG_SKIP_PROXY_DETECT"):
         return _proxy_cache["value"]
     try:
-        lib = load_library()
-        settings = lib.get("settings", {})
+        config, port = proxy_settings()
     except LibraryCorrupt:
-        # 档案损坏时不去探测代理：bootstrap 仍要能打开恢复界面
         return _proxy_cache["value"]
-    cfg = (settings.get("proxy") or "auto").strip()
-    if cfg not in ("auto", ""):
-        if cfg.lower() in ("direct", "none", "off", "关闭"):
-            return None
-        return cfg
+    value, source = proxy_state(config, port)
+    if source in ("manual", "direct") or (not force and source != "auto:pending"):
+        return value
+    started = time.monotonic()
     with _proxy_lock:
-        now = time.time()
-        cached = _proxy_cache["value"]
-        age = now - (_proxy_cache["at"] or 0)
-        if not force:
-            if cached and age < PROXY_CACHE_TTL:
-                return cached
-            if not cached and _proxy_cache["at"] and age < PROXY_NEGATIVE_TTL:
-                return None
-            if cached:
-                # 缓存过期时只复验原代理，避免每次把 8 个端口全扫一遍
-                if _bgm_probe(cached, 3):
-                    _proxy_cache["at"] = now
-                    return cached
-        val, src = detect_proxy(settings.get("proxy_port"))
-        _proxy_cache.update({"at": time.time(), "value": val, "source": src})
-        return val
+        value, source = proxy_state(config, port)
+        if source != "auto:pending" and (not force or _proxy_cache["at"] >= started):
+            return value
+        cached = _proxy_cache["value"] if _proxy_cache.get("port") == port else None
+        if cached and not force and _bgm_probe(cached, 3):
+            _proxy_cache["at"] = time.monotonic()
+            return cached
+        value, source = detect_proxy(port)
+        _proxy_cache.update(at=time.monotonic(), value=value, source=source, port=port)
+        return value
+
+
+SEARCH_TIMEOUT = 10
+_search_workers = concurrent.futures.ThreadPoolExecutor(max_workers=24, thread_name_prefix="search")
+_search_context = threading.local()
+
+
+class SearchBatch:
+    """一次全站搜索共享截止时间和相同的上游查询，重搜时可以立即重试失败的来源。"""
+    def __init__(self):
+        self.deadline = time.monotonic() + SEARCH_TIMEOUT
+        self.requests = {}
+        self.lock = threading.Lock()
+
+    def run(self, fn, keyword, category):
+        _search_context.batch = self
+        try:
+            if time.monotonic() >= self.deadline:
+                raise TimeoutError()
+            return fn(keyword, category)
+        finally:
+            del _search_context.batch
+
+
+def search_json(url, **kwargs):
+    # 仅用于相同 URL 对应同一查询的 GET 接口。各分类独立转换和排序原始结果。
+    batch = getattr(_search_context, "batch", None)
+    if batch is None:
+        return http_json(url, **kwargs)
+    request = concurrent.futures.Future()
+    with batch.lock:
+        future = batch.requests.setdefault(url, request)
+    if future is request:
+        try:
+            future.set_result(http_json(url, **kwargs))
+        except Exception as error:
+            future.set_exception(error)
+    return future.result(timeout=max(0, batch.deadline - time.monotonic()))
 
 
 def http_get(url, headers=None, proxy=None, timeout=12, data=None, method=None):
+    batch = getattr(_search_context, "batch", None)
+    if batch is not None:
+        timeout = min(timeout, batch.deadline - time.monotonic())
+        if timeout <= 0:
+            raise TimeoutError()
     h = {"User-Agent": UA, "Accept-Language": "zh-CN,zh;q=0.9", "Accept": "*/*"}
     if headers:
         h.update({k: v for k, v in headers.items() if v})
@@ -1040,7 +1728,7 @@ def _bangumi_fetch_type(keyword, t):
     """查 Bangumi 某一 type 的搜索结果；请求失败时直接抛出，由调用方决定降级。"""
     url = ("https://api.bgm.tv/search/subject/" + quote(keyword) +
            f"?type={t}&responseGroup=large&max_results=10")
-    j = http_json(url, headers={"User-Agent": UA_BGM}, proxy=resolve_proxy(), timeout=8)
+    j = search_json(url, headers={"User-Agent": UA_BGM}, proxy=resolve_proxy(), timeout=8)
     return j.get("list") or []
 
 
@@ -1418,10 +2106,7 @@ def douban_search(keyword, category):
     kind = "book" if category in ("book", "novel") else "movie"
     base = "https://book.douban.com" if kind == "book" else "https://movie.douban.com"
     url = base + "/j/subject_suggest?q=" + quote(keyword)
-    try:
-        raw = http_json(url, headers={"Referer": base + "/"})
-    except Exception:
-        return []
+    raw = search_json(url, headers={"Referer": base + "/"})
     out = []
     for it in (raw or [])[:12]:
         title = it.get("title") or ""
@@ -1569,10 +2254,7 @@ def _weread_large_cover(deep_link, small_cover="", timeout=8):
 
 def weread_search(keyword, category):
     url = "https://weread.qq.com/web/search/global?keyword=" + quote(keyword)
-    try:
-        j = http_json(url, headers={"Referer": "https://weread.qq.com/"})
-    except Exception:
-        return []
+    j = search_json(url, headers={"Referer": "https://weread.qq.com/"})
     out = []
     for b in (j.get("books") or [])[:12]:
         info = b.get("bookInfo") or {}
@@ -1721,10 +2403,7 @@ def bilibili_search(keyword, category):
     st = "media_ft" if category == "movie" else "media_bangumi"
     url = ("https://api.bilibili.com/x/web-interface/search/type?search_type=" + st +
            "&keyword=" + quote(keyword) + "&page=1")
-    try:
-        j = http_json(url, headers={"Referer": "https://www.bilibili.com/"})
-    except Exception:
-        return []
+    j = http_json(url, headers={"Referer": "https://www.bilibili.com/"})
     res = ((j.get("data") or {}).get("result") or [])
     out = []
     for it in res[:10]:
@@ -2504,17 +3183,43 @@ def store_media(kind, name, raw, *, replace=False, touch=False):
         return existing is None
 
 
-def media_relocation_plan(lib):
+def series_media_keys(lib, ids):
+    if not ids:
+        return set()
+    return {key for series in lib.get("series", []) if isinstance(series, dict) and series.get("id") in ids
+            for key in item_media_references(series)}
+
+
+def changed_media_keys(lib, before, after):
+    """同时考虑解除绑定和新增绑定。成员分类变化也会影响系列素材的归属。"""
+    old_keys = item_media_references(before)
+    new_keys = item_media_references(after)
+    old_links = {link.get("id") for link in before.get("seriesLinks") or [] if isinstance(link, dict)}
+    new_links = {link.get("id") for link in after.get("seriesLinks") or [] if isinstance(link, dict)}
+    if before.get("category") != after.get("category"):
+        return old_keys | new_keys | series_media_keys(lib, old_links | new_links)
+    return (old_keys ^ new_keys) | series_media_keys(lib, old_links ^ new_links)
+
+
+def media_relocation_plan(lib, media_keys=None):
+    # 共享文件的最终分类取决于所有引用者，只对本次涉及的文件查找磁盘路径。
+    selected = None if media_keys is None else {os.path.normcase(key).replace("\\", "/") for key in media_keys}
     owners = {}
     series_categories = {}
+
+    def add_owners(item, categories):
+        for key in item_media_references(item):
+            key = os.path.normcase(key).replace("\\", "/")
+            if selected is None or key in selected:
+                owners.setdefault(key, set()).update(categories)
+
     for work in lib.get("works", []):
         if not isinstance(work, dict):
             continue
         category = work.get("category")
         if not isinstance(category, str) or category not in CATEGORIES:
             category = "shared"
-        for key in item_media_references(work):
-            owners.setdefault(os.path.normcase(key).replace("\\", "/"), set()).add(category)
+        add_owners(work, {category})
         for link in work.get("seriesLinks") or []:
             if isinstance(link, dict) and isinstance(link.get("id"), str):
                 series_categories.setdefault(link["id"], set()).add(category)
@@ -2522,8 +3227,7 @@ def media_relocation_plan(lib):
         if not isinstance(series, dict):
             continue
         categories = series_categories.get(series.get("id")) or {"series"}
-        for key in item_media_references(series):
-            owners.setdefault(os.path.normcase(key).replace("\\", "/"), set()).update(categories)
+        add_owners(series, categories)
     plan = []
     missing = []
     for key, categories in sorted(owners.items()):
@@ -2568,7 +3272,7 @@ def backup_media_layout(plan):
         with zipfile.ZipFile(pending, "x", zipfile.ZIP_DEFLATED, compresslevel=1) as archive:
             archive.write(LIB_PATH, "library.json")
             for kind, filename, source, _ in plan:
-                archive.write(source, f"{kind}/{filename}")
+                archive.write(source, f"{kind}/{filename}", compress_type=zipfile.ZIP_STORED)
         with zipfile.ZipFile(pending) as archive:
             if archive.testzip() is not None:
                 raise ValueError("素材备份校验失败")
@@ -2582,10 +3286,7 @@ def backup_media_layout(plan):
 def scan_unused_media():
     # The settings list is capped; all restorable snapshots must protect their media.
     try:
-        with open(LIB_PATH, "r", encoding="utf-8") as f:
-            lib = json.load(f)
-        check_library(lib)
-        active = media_references(lib)
+        active = media_references(read_library_file(LIB_PATH))
     except (OSError, ValueError):
         raise ValueError("无法检查主档案，未移动任何文件") from None
     backups = set()
@@ -2597,10 +3298,7 @@ def scan_unused_media():
                 if not entry.name.endswith(".json") or not entry.is_file():
                     continue
                 try:
-                    with open(entry.path, "r", encoding="utf-8") as f:
-                        lib = json.load(f)
-                    check_library(lib)
-                    backups.update(media_references(lib))
+                    backups.update(media_references(read_library_file(entry.path)))
                 except (OSError, ValueError):
                     raise ValueError(f"无法检查{label}「{entry.name}」，未移动任何文件") from None
     candidates = []
@@ -3005,6 +3703,7 @@ def commit_upscale(prepared):
                     for owner in owners:
                         replacements.setdefault(owner, {})[url] = (row["digest"], path, name)
         used, bindings = {}, 0
+        media_keys = set()
         for collection in ("works", "series"):
             for item in lib[collection]:
                 changes = replacements.get((collection, item.get("id"))) if isinstance(item, dict) else None
@@ -3016,6 +3715,7 @@ def commit_upscale(prepared):
                     match = changes.get(value.strip().lstrip("/")) if isinstance(value, str) else None
                     if match:
                         digest, path, name = match
+                        media_keys.update((value.strip().lstrip("/"), "covers/" + name))
                         slots[i] = "/covers/" + name
                         used[digest] = (path, name)
                         bindings += 1
@@ -3025,11 +3725,10 @@ def commit_upscale(prepared):
                     item["immersiveBackgroundUrls"] = slots
                     item["immersiveBackgroundUrl"] = slots[0]
         if used:
-            if not snapshot_library(lib["settings"].get("backup_keep", 30)):
-                raise ValueError("无法建立写前备份，已停止应用高清图")
-            for path, name in used.values():
-                store_media("covers", name, path.read_bytes(), touch=True)
-            save_library(lib, snapshot=False)
+            with pending_snapshot(lib, library_revision()):
+                for path, name in used.values():
+                    store_media("covers", name, path.read_bytes(), touch=True)
+                save_library(lib, snapshot=False, media_keys=media_keys)
     return len(used), bindings
 
 
@@ -3179,33 +3878,33 @@ def apply_bgm(target, payload):
             target.pop("bgm", None)
 
 
-def validate_audio_bindings(lib):
-    if not isinstance(lib.get("series", []), list):
-        raise ValueError("备份 series 格式不正确")
-    for item in lib["works"] + lib.get("series", []):
-        if not isinstance(item, dict):
-            raise ValueError("备份条目格式不正确")
-        validate_bgm(item.get("bgm"))
-
-
 def is_mp3(raw):
+    return is_mp3_stream(io.BytesIO(raw), len(raw))
+
+
+def is_mp3_stream(source, size):
     """识别 ID3 后的 MPEG 音频帧头；实际解码由浏览器完成。"""
-    if not raw or len(raw) > AUDIO_LIMIT:
+    if not 0 < size <= AUDIO_LIMIT:
         return False
+    header = source.read(10)
     start = 0
-    if raw[:3] == b"ID3":
-        if len(raw) < 10 or any(n > 127 for n in raw[6:10]):
+    if header[:3] == b"ID3":
+        if len(header) < 10 or any(n > 127 for n in header[6:10]):
             return False
-        start = 10 + sum(n << shift for n, shift in zip(raw[6:10], (21, 14, 7, 0)))
-    for i in range(start, min(len(raw) - 3, start + 65536)):
+        start = 10 + sum(n << shift for n, shift in zip(header[6:10], (21, 14, 7, 0)))
+    if start >= size:
+        return False
+    source.seek(start)
+    raw = source.read(65536 + 3)
+    for i in range(len(raw) - 3):
         a, b, c = raw[i:i + 3]
         if a == 255 and b & 224 == 224 and (b >> 3) & 3 != 1 and (b >> 1) & 3 == 1 and (c >> 4) not in (0, 15) and (c >> 2) & 3 != 3:
             return True
     return False
 
 
-def add_audio_to_zip(archive, lib, all_files=False):
-    names = {name for _, name, _, _ in iter_media("audio")} if all_files else {
+def add_audio_to_zip(archive, lib):
+    names = {
         (item.get("bgm") or {}).get("src", "").rsplit("/", 1)[-1]
         for item in lib.get("works", []) + lib.get("series", [])
         if isinstance(item.get("bgm"), dict) and (item["bgm"].get("src") or "").startswith("/audio/")}
@@ -3216,57 +3915,106 @@ def add_audio_to_zip(archive, lib, all_files=False):
                 archive.write(path, "audio/" + name)
 
 
-def normalize_work(payload, existing=None):
-    # 在归一化其他字段和下载封面前验证；未提交时保留已有值。
-    if "immersiveBackgroundUrl" in payload or "immersiveBackgroundUrls" in payload:
-        apply_immersive_background({}, payload)
-    apply_bgm({}, payload)
-    cat = payload.get("category") or (existing or {}).get("category") or "book"
-    if cat not in CATEGORIES:
-        cat = "book"
-    w = existing or {}
-    w["id"] = w.get("id") or new_id("w_")
-    w["category"] = cat
-    w["title"] = (payload.get("title") or w.get("title") or "").strip()
-    w["originalTitle"] = (payload.get("originalTitle") or "").strip()
-    w["aliases"] = [a for a in (payload.get("aliases") or []) if a]
-    w["year"] = str(payload.get("year") or "").strip()
-    w["tags"] = [t for t in (payload.get("tags") or []) if t]
-    w["summary"] = (payload.get("summary") or "").strip()
-    w["creators"] = [c for c in (payload.get("creators") or []) if c and c.get("name")]
-    w["source"] = payload.get("source") or w.get("source") or {"name": "manual", "label": "手动"}
-    w["infobox"] = [p for p in (payload.get("infobox") or []) if p.get("key") and p.get("value")]
-    w["userFields"] = [p for p in (payload.get("userFields") or w.get("userFields") or [])
-                       if p.get("key") and p.get("value")]
-    links = payload.get("seriesLinks")
-    if links is None:
-        links = w.get("seriesLinks") or []
-    clean = []
-    for lk in links:
-        sid = (lk or {}).get("id")
-        if not sid:
+def apply_source_rating(target, incoming):
+    """来源分数和统计信息成对更新，避免新评分沿用旧来源的人数。"""
+    score = incoming.get("ratingRef")
+    if score in (None, "") or isinstance(score, bool):
+        return
+    try:
+        score = float(score)
+    except (TypeError, ValueError, OverflowError):
+        return
+    if not 0 <= score <= 10:
+        return
+    target["ratingRef"] = score
+    meta = incoming.get("ratingMeta")
+    target["ratingMeta"] = dict(meta) if isinstance(meta, dict) else {}
+
+
+def bookmark_rating_meta(source, obj, infobox):
+    meta = obj.get("ratingMeta")
+    total = meta.get("total") if isinstance(meta, dict) else None
+    listed = next((item["value"] for item in infobox if item["key"] == "评分人数"), None)
+    for value in (total, listed):
+        number = re.fullmatch(r"([0-9]{1,15})(?:\.0+)?", str(value).strip())
+        if number:
+            return {"source": source, "total": int(number[1])}
+    return {"source": source}
+
+
+def normalize_series_links(links, valid_ids=None):
+    """同一系列只保留首次出现的关联，与读取旧档案时的成员索引一致。"""
+    check_series_links(links)
+    result = []
+    seen = set()
+    for link in links:
+        sid = link["id"]
+        if sid in seen or (valid_ids is not None and sid not in valid_ids):
             continue
-        role = lk.get("role") if lk.get("role") in SERIES_ROLES else "main"
-        clean.append({"id": sid, "role": role, "required": bool(lk.get("required", True))})
-    w["seriesLinks"] = clean
+        seen.add(sid)
+        role = link.get("role")
+        if not isinstance(role, str) or role not in SERIES_ROLES:
+            role = "main"
+        result.append({**link, "role": role, "required": bool(link.get("required", True))})
+    return result
+
+
+def normalize_details(item, payload):
+    """作品与系列共有的可编辑资料。未提交的字段沿用已有值，空列表可明确清空。"""
+    for key in ("originalTitle", "summary"):
+        item[key] = (payload.get(key, item.get(key)) or "").strip()
+    item["tags"] = [t for t in (payload.get("tags", item.get("tags")) or []) if t]
+    creators = payload.get("creators", item.get("creators")) or []
+    item["creators"] = [c for c in creators if c and c.get("name")]
+    item["source"] = payload.get("source") or item.get("source") or {"name": "manual", "label": "手动"}
+    for key in ("infobox", "userFields"):
+        fields = payload.get(key, item.get(key)) or []
+        item[key] = [p for p in fields if p.get("key") and p.get("value") not in (None, "")]
+    apply_immersive_background(item, payload)
+    apply_bgm(item, payload)
     cover = payload.get("cover")
     if cover is None:
         cover = payload.get("coverUrl")
     if cover is None:
-        cover = w.get("cover")
+        cover = item.get("cover")
     if cover and not str(cover).startswith(("covers/", "/covers/")):
-        local = save_cover(cover, referer=payload.get("coverReferer"),
-                           proxy=bool(payload.get("coverProxy")))
-        cover = local or ""
-    w["cover"] = cover or ""
-    apply_immersive_background(w, payload)
-    apply_bgm(w, payload)
-    w["createdAt"] = w.get("createdAt") or now_iso()
-    w["updatedAt"] = now_iso()
-    w.setdefault("rating", None)
-    w.setdefault("ratingHistory", [])
-    w.setdefault("experiences", [])
-    return w
+        local = save_cover(cover, referer=payload.get("coverReferer"), proxy=bool(payload.get("coverProxy")))
+        cover = local or item.get("cover")
+    item["cover"] = cover or ""
+    item["createdAt"] = item.get("createdAt") or now_iso()
+    item["updatedAt"] = now_iso()
+    fill_item_defaults(item)
+    return item
+
+
+def normalize_work(payload, existing=None):
+    work = dict(existing or {})
+    work["id"] = work.get("id") or new_id("w_")
+    category = payload.get("category") or work.get("category") or "book"
+    work["category"] = category if category in CATEGORIES else "book"
+    work["title"] = (payload.get("title") or work.get("title") or "").strip()
+    work["aliases"] = [a for a in (payload.get("aliases", work.get("aliases")) or []) if a]
+    work["year"] = str(payload.get("year", work.get("year")) or "").strip()
+    apply_source_rating(work, payload)
+    links = payload.get("seriesLinks")
+    if links is None:
+        links = work.get("seriesLinks") or []
+    work["seriesLinks"] = normalize_series_links(links)
+    return normalize_details(work, payload)
+
+
+def normalize_series(payload, existing=None):
+    series = dict(existing or {})
+    series["id"] = series.get("id") or new_id("s_")
+    series["name"] = (payload.get("name") or series.get("name") or "").strip()
+    kind = payload.get("kind") or series.get("kind") or "mixed"
+    series["kind"] = kind if kind in SERIES_KINDS else "mixed"
+    series["note"] = (payload.get("note", series.get("note")) or "").strip()
+    order = payload.get("memberOrder", series.get("memberOrder"))
+    if isinstance(order, list):
+        ids = (str(wid or "").strip() for wid in order)
+        series["memberOrder"] = list(dict.fromkeys(wid for wid in ids if wid))
+    return normalize_details(series, payload)
 
 
 # ---------------------------------------------------------------- TMDB 剪贴板导入
@@ -3405,7 +4153,7 @@ def _tmdb_rating_ref(value):
         score = float(value)
     except (TypeError, ValueError):
         raise ValueError("TMDB 评分格式不正确")
-    if score < 0 or score > 10:
+    if not 0 <= score <= 10:
         raise ValueError("TMDB 评分超出范围")
     return round(score, 1)
 
@@ -3465,6 +4213,7 @@ def validate_tmdb_payload(raw):
     infobox = _tmdb_infobox(obj.get("infobox"))
     cover_url = _tmdb_cover_url(obj.get("coverUrl"))
     rating_ref = _tmdb_rating_ref(obj.get("ratingRef"))
+    rating_meta = bookmark_rating_meta("TMDB", obj, infobox) if rating_ref is not None else {}
 
     return {
         "category": "movie",
@@ -3489,6 +4238,7 @@ def validate_tmdb_payload(raw):
         # TMDB 图片在部分网络下直连超时，保存时允许先走本机代理再回退直连。
         "coverProxy": True,
         "ratingRef": rating_ref,
+        "ratingMeta": rating_meta,
     }
 
 
@@ -3503,7 +4253,7 @@ def _tmdb_work_identity(work):
             kind, tid, _ = _tmdb_detail_info(src.get("url"))
         except ValueError:
             return None
-    return kind, tid
+    return kind, tid.lstrip("0") or "0"
 
 
 def _tmdb_work_brief(work):
@@ -3520,7 +4270,7 @@ def _tmdb_work_brief(work):
             "type": (work.get("source") or {}).get("type") or "",
             "id": (work.get("source") or {}).get("id") or "",
         },
-        "coverUrl": ("/" + work["cover"]).replace("//", "/") if work.get("cover") else "",
+        "coverUrl": cover_url(work),
     }
 
 
@@ -3537,8 +4287,13 @@ def _tmdb_find_targets(lib, draft, target_id=None):
             raise ValueError("要导入的作品不存在")
         if target.get("category") != "movie":
             raise ValueError("只能向影视剧作品导入 TMDB 资料")
-    identity = (draft["source"]["type"], str(draft["source"]["id"]))
-    match = next((w for w in works if _tmdb_work_identity(w) == identity), None)
+    identity = _tmdb_work_identity(draft)
+    matches = [w for w in works if _tmdb_work_identity(w) == identity]
+    match = next((w for w in matches if w is not target), None)
+    if not match and matches:
+        match = matches[0]
+    if not target and len(matches) > 1:
+        raise ValueError("多个作品绑定了相同的 TMDB 条目，请先在作品库中核对来源")
     title_matches = []
     norm = _tmdb_norm_title(draft["title"])
     if norm:
@@ -3555,21 +4310,37 @@ def _tmdb_find_targets(lib, draft, target_id=None):
     return target, match, title_matches
 
 
+def _tmdb_binding(target, match, draft):
+    if target and match and match is not target:
+        return {"conflict": f"该 TMDB 条目已绑定《{match.get('title') or '未命名'}》，请前往已有作品更新。"}
+    current = _tmdb_work_identity(target)
+    incoming = _tmdb_work_identity(draft)
+    if current and current != incoming:
+        return {"change": {"from": "/".join(current), "to": "/".join(incoming)}}
+    return {}
+
+
 def _tmdb_preview_response(lib, draft, target_id=None):
     target, match, title_matches = _tmdb_find_targets(lib, draft, target_id)
+    binding = _tmdb_binding(target, match, draft)
     warnings = []
-    if target:
-        current_identity = _tmdb_work_identity(target)
-        if current_identity and current_identity != (draft["source"]["type"], str(draft["source"]["id"])):
-            warnings.append("当前作品已有的 TMDB 身份与粘贴资料不一致；仅补空不会覆盖，覆盖模式会替换 TMDB 字段。")
-        elif not current_identity:
-            warnings.append("当前作品不是 TMDB 来源；仅补空不会覆盖，覆盖模式会把来源和资料改为 TMDB。")
-    if match and (not target or match.get("id") != target.get("id")):
+    if "conflict" in binding:
+        warnings.append(binding["conflict"])
+    elif "change" in binding:
+        change = binding["change"]
+        warnings.append(f"当前绑定 {change['from']}，新资料为 {change['to']}。更换绑定需要确认覆盖。")
+    elif target and not _tmdb_work_identity(target):
+        if (target.get("source") or {}).get("name") in (None, "", "manual"):
+            warnings.append("导入后将为当前作品绑定此 TMDB 条目。")
+        else:
+            warnings.append("仅补空字段会保留原来源，覆盖资料会将来源更换为 TMDB。")
+    elif match and not target:
         warnings.append("库中已有相同 TMDB 条目，确认后会更新该作品，不会新建重复条目。")
-    if title_matches and not target:
+    if title_matches and not target and not match:
         warnings.append("存在同名但 TMDB ID 不同的作品；本次不会按标题合并，会新建独立条目。")
-    action = "update" if (target or match) else "create"
+    action = "conflict" if "conflict" in binding else "update" if (target or match) else "create"
     return {
+        **binding,
         "draft": draft,
         "identity": {"type": draft["source"]["type"], "id": draft["source"]["id"]},
         "target": _tmdb_work_brief(target),
@@ -3580,109 +4351,53 @@ def _tmdb_preview_response(lib, draft, target_id=None):
     }
 
 
-def _tmdb_merge_infobox(existing, incoming):
-    """已有非空字段优先；只补充已有 infobox 缺失的 key。"""
-    result = []
-    keys = set()
-    for item in existing or []:
-        if not isinstance(item, dict):
-            continue
-        key = str(item.get("key") or "").strip()
-        val = str(item.get("value") or "").strip()
-        if key and val:
-            result.append({"key": key, "value": val})
-            keys.add(key)
-    for item in incoming or []:
-        key = item.get("key")
-        val = item.get("value")
-        if key and val and key not in keys:
-            result.append({"key": key, "value": val})
-            keys.add(key)
-    return result
-
-
-def _tmdb_merge_work(work, draft):
-    """已有作品只补空字段；已有封面、简介、标签、创作者、别名等均不覆盖。"""
-    existing = dict(work)
-    payload = dict(existing)
-    payload["category"] = "movie"
-    if not (existing.get("title") or "").strip():
-        payload["title"] = draft["title"]
-    if not (existing.get("originalTitle") or "").strip():
-        payload["originalTitle"] = draft["originalTitle"]
-    if not existing.get("aliases"):
-        payload["aliases"] = draft["aliases"]
-    if not (existing.get("year") or "").strip():
-        payload["year"] = draft["year"]
-    if not existing.get("tags"):
-        payload["tags"] = draft["tags"]
-    if not (existing.get("summary") or "").strip():
-        payload["summary"] = draft["summary"]
-    if not existing.get("creators"):
-        payload["creators"] = draft["creators"]
-    payload["infobox"] = _tmdb_merge_infobox(existing.get("infobox"), draft["infobox"])
-    if not existing.get("source"):
-        payload["source"] = draft["source"]
-    if not existing.get("cover") and draft.get("coverUrl"):
-        # payload 里如果还留着 cover=""，normalize_work() 会优先用空封面并跳过 coverUrl。
-        payload.pop("cover", None)
-        payload["coverUrl"] = draft["coverUrl"]
-        payload["coverReferer"] = draft.get("coverReferer")
-        payload["coverProxy"] = True
-    return normalize_work(payload, existing=existing)
-
-
-def _tmdb_overwrite_infobox(existing, incoming):
-    """覆盖模式下用 TMDB 的非空 infobox 替换同名 key，保留用户自定义的其他 key。"""
-    result = []
-    positions = {}
-    for item in existing or []:
-        if not isinstance(item, dict):
-            continue
-        key = str(item.get("key") or "").strip()
-        val = str(item.get("value") or "").strip()
-        if key and val:
+def merge_infobox(existing, incoming, *, overwrite):
+    """保留自填字段、扩展属性和原有顺序，按键补入或更新来源资料。"""
+    result = [dict(item) for item in existing or [] if isinstance(item, dict) and item.get("key")]
+    positions = {str(item["key"]).strip(): i for i, item in enumerate(result)}
+    for field in incoming:
+        key = field["key"]
+        if key not in positions:
             positions[key] = len(result)
-            result.append({"key": key, "value": val})
-    for item in incoming or []:
-        key = str(item.get("key") or "").strip()
-        val = str(item.get("value") or "").strip()
-        if not key or not val:
-            continue
-        if key in positions:
-            result[positions[key]] = {"key": key, "value": val}
+            result.append(dict(field))
         else:
-            positions[key] = len(result)
-            result.append({"key": key, "value": val})
+            previous = result[positions[key]]
+            if overwrite or previous.get("value") in (None, ""):
+                previous.update(field)
     return result
 
 
-def _tmdb_overwrite_work(work, draft):
-    """覆盖模式：用 TMDB 的非空字段替换已有字段，保留评分、经历、系列和用户字段。"""
-    existing = dict(work)
-    old_cover = existing.get("cover") or ""
+def merge_work_details(existing, draft, *, overwrite):
+    """来源资料只更新描述字段。个人评分、经历、系列、自填字段由原作品提供。"""
     payload = dict(existing)
-    payload["category"] = "movie"
-    payload["title"] = draft["title"]
-    for field in ("originalTitle", "year", "summary"):
-        incoming = draft.get(field)
-        payload[field] = incoming if incoming else (existing.get(field) or "")
-    for field in ("aliases", "tags", "creators"):
-        incoming = draft.get(field)
-        payload[field] = incoming if incoming else (existing.get(field) or [])
-    payload["infobox"] = _tmdb_overwrite_infobox(existing.get("infobox"), draft["infobox"])
-    payload["source"] = draft["source"]
-    if draft.get("coverUrl"):
-        # 覆盖封面时必须移除旧的本地 cover，否则 normalize_work() 不会下载新图。
-        payload.pop("cover", None)
-        payload["coverUrl"] = draft["coverUrl"]
+    for field in ("title", "originalTitle", "year", "summary", "aliases", "tags", "creators"):
+        value = draft.get(field)
+        current = existing.get(field)
+        if isinstance(current, str):
+            current = current.strip()
+        if value and (overwrite or not current):
+            payload[field] = value
+    if draft.get("source") and (overwrite or (existing.get("source") or {}).get("name") in (None, "", "manual")):
+        payload["source"] = draft["source"]
+    if overwrite or existing.get("ratingRef") in (None, ""):
+        apply_source_rating(payload, draft)
+    cover = draft.get("coverUrl") or draft.get("cover")
+    if cover and (overwrite or not existing.get("cover")):
+        payload["cover"] = cover
         payload["coverReferer"] = draft.get("coverReferer")
-        payload["coverProxy"] = True
-    result = normalize_work(payload, existing=existing)
-    # 新封面下载失败时保留旧封面，避免“覆盖”把已有图清空。
-    if not result.get("cover") and old_cover:
-        result["cover"] = old_cover
-    return result
+        payload["coverProxy"] = draft.get("coverProxy", False)
+    return payload
+
+
+def _tmdb_update_work(work, draft, *, overwrite):
+    existing = dict(work)
+    if overwrite and _tmdb_work_identity(existing) != _tmdb_work_identity(draft):
+        existing.pop("ratingRef", None)
+        existing.pop("ratingMeta", None)
+    payload = merge_work_details(existing, {**draft, "coverProxy": True}, overwrite=overwrite)
+    payload["category"] = "movie"
+    payload["infobox"] = merge_infobox(existing.get("infobox"), draft["infobox"], overwrite=overwrite)
+    return normalize_work(payload, existing=existing)
 
 
 def _tmdb_apply_overrides(draft, overrides):
@@ -3726,13 +4441,13 @@ def _tmdb_first_experience(value):
     date = value.get("date")
     if date:
         date = _tmdb_text(date, 10, "经历日期")
-        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date):
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date) or not parse_date_loose(date):
             raise ValueError("经历日期格式不正确")
-    return {"date": date or datetime.now().strftime("%Y-%m-%d"),
-            "status": status, "content": content}
+    return make_experience(date or datetime.now().strftime("%Y-%m-%d"), status, content)
 
 
-def import_tmdb_work(raw, target_id=None, overrides=None, rating=None, first_experience=None, mode="merge"):
+def import_tmdb_work(raw, target_id=None, overrides=None, rating=None, first_experience=None, mode="merge",
+                     confirmed_change=None):
     """校验并保存 TMDB 资料；mode=merge 只补空，mode=overwrite 覆盖 TMDB 字段。"""
     mode = str(mode or "merge").strip().lower()
     if mode not in TMDB_IMPORT_MODES:
@@ -3746,38 +4461,36 @@ def import_tmdb_work(raw, target_id=None, overrides=None, rating=None, first_exp
     with _lock:
         lib = load_library()
         target, match, _ = _tmdb_find_targets(lib, draft, target_id)
+        binding = _tmdb_binding(target, match, draft)
+        if "conflict" in binding:
+            raise ValueError(binding["conflict"])
+        if binding.get("change") != confirmed_change or (confirmed_change and mode != "overwrite"):
+            raise ValueError("TMDB 绑定发生变化，请重新预览并确认更换绑定")
         existing = target or match
         if existing:
-            if mode == "overwrite":
-                merged = _tmdb_overwrite_work(existing, draft)
-            else:
-                merged = _tmdb_merge_work(existing, draft)
-            # 只有用户表单明确提交才改变个人背景；资料源合并/覆盖均不能覆盖它。
+            merged = _tmdb_update_work(existing, draft, overwrite=mode == "overwrite")
+            # 旧版新增表单总会提交空背景和空音乐。仅在明确指定编辑目标时允许解绑。
             if isinstance(overrides, dict):
-                apply_immersive_background(merged, overrides)
-                apply_bgm(merged, overrides)
+                if target or draft.get("immersiveBackgroundUrls"):
+                    apply_immersive_background(merged, overrides)
+                if target or draft.get("bgm"):
+                    apply_bgm(merged, overrides)
             works = lib.get("works") or []
             for i, w in enumerate(works):
                 if str(w.get("id")) == str(existing.get("id")):
                     works[i] = merged
                     break
-            save_library(lib)
+            save_library(lib, media_keys=changed_media_keys(lib, existing, merged))
             return "updated", merged
-        work = normalize_work(dict(draft))
-        if rating not in (None, ""):
-            try:
-                score = float(rating)
-            except (TypeError, ValueError):
-                raise ValueError("初始评分格式不正确")
-            if score < 0 or score > 10:
-                raise ValueError("初始评分超出范围")
-            work["rating"] = round(score * 2) / 2
-            work["ratingHistory"] = [{"date": datetime.now().strftime("%Y-%m-%d"),
-                                      "score": work["rating"], "reason": "导入初评"}]
-        if first_experience:
-            work["experiences"] = [_tmdb_first_experience(first_experience)]
+        experience = _tmdb_first_experience(first_experience) if first_experience else None
+        score = rating_score(rating, strict=True) if rating not in (None, "") else None
+        work = normalize_work(draft)
+        if score is not None:
+            record_rating(work, score, "导入初评")
+        if experience:
+            work["experiences"] = [experience]
         (lib.setdefault("works", [])).append(work)
-        save_library(lib)
+        save_library(lib, media_keys=changed_media_keys(lib, {}, work))
         return "created", work
 
 
@@ -3922,13 +4635,13 @@ def _youshu_cover_info(value):
 
 
 def _youshu_rating(value):
-    if value in (None, ""):
+    if value in (None, "") or isinstance(value, bool):
         return None
     try:
         score = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
-    if score < 0 or score > 10:
+    if not 0 <= score <= 10:
         return None
     return round(score, 1)
 
@@ -3980,13 +4693,6 @@ def validate_youshu_payload(raw):
     infobox = _youshu_infobox(obj.get("infobox"))
     cover_url, cover_warning = _youshu_cover_info(obj.get("coverUrl"))
     score = _youshu_rating(obj.get("ratingRef"))
-    votes = None
-    for item in infobox:
-        if item.get("key") == "评分人数":
-            try:
-                votes = int(float(item.get("value")) + 0.5)
-            except (TypeError, ValueError):
-                votes = None
     warnings = []
     if cover_warning:
         warnings.append(cover_warning)
@@ -4015,10 +4721,7 @@ def validate_youshu_payload(raw):
         },
     }
     if score is not None:
-        meta = {"source": "优书网"}
-        if votes is not None:
-            meta["total"] = votes
-        draft["ratingMeta"] = meta
+        draft["ratingMeta"] = bookmark_rating_meta("优书网", obj, infobox)
     return draft, warnings
 
 
@@ -4043,7 +4746,7 @@ def _youshu_work_brief(work):
         "title": work.get("title") or "",
         "category": work.get("category") or "",
         "year": work.get("year") or "",
-        "coverUrl": ("/" + work["cover"]).replace("//", "/") if work.get("cover") else "",
+        "coverUrl": cover_url(work),
         "source": {
             "name": src.get("name") or "",
             "label": src.get("label") or SOURCE_LABELS.get(src.get("name") or "", ""),
@@ -4106,36 +4809,54 @@ def _youshu_preview_response(lib, draft, target_id, warnings=None):
     }
 
 
+def experience_order(entry):
+    return (entry.get("date") or "", entry.get("createdAt") or "")
+
+
 def effective_experience(work):
-    """当前状态由『经历日期』最新的一条决定，而不是最后添加的那条。
-    同一天有多条时，按添加先后，后加的算更新。"""
-    exps = work.get("experiences") or []
-    best_key, best = None, None
-    for i, e in enumerate(exps):
-        key = (str(e.get("date") or ""), str(e.get("createdAt") or ""), i)
-        if best is None or key >= best_key:
-            best_key, best = key, e
-    return best
+    """日期和添加时间相同时，取入库顺序靠后的记录。"""
+    return max(reversed(work.get("experiences") or []), key=experience_order, default=None)
+
+
+def experience_status(entry):
+    status = entry.get("status") if entry else None
+    return status if status in STATUS_ORDER else "not_started"
 
 
 def effective_status(work):
-    e = effective_experience(work)
-    if not e:
-        return "not_started"
-    st = e.get("status")
-    return st if st in STATUS_ORDER else "not_started"
+    return experience_status(effective_experience(work))
+
+
+def experience_records(item):
+    """按原始存储顺序为缺少编号的旧经历生成稳定标识，只在编辑时写入。"""
+    records = []
+    seen = set()
+    for index, entry in enumerate(item.get("experiences") or []):
+        ident = entry.get("id")
+        if not ident or ident in seen:
+            raw = json.dumps([item.get("id"), index, entry], sort_keys=True, ensure_ascii=False)
+            ident = "legacy_" + hashlib.sha256(raw.encode()).hexdigest()[:24]
+            entry = dict(entry, id=ident)
+        seen.add(ident)
+        records.append(entry)
+    return records
+
+
+def cover_url(item):
+    cover = item.get("cover") or ""
+    return "/" + cover.lstrip("/") if cover else ""
 
 
 def work_view(work):
     v = dict(work)
-    v["status"] = effective_status(work)
+    records = sorted(experience_records(work), key=experience_order)
+    current = records[-1] if records else None
+    v["experiences"] = records
+    v["status"] = experience_status(current)
     v["statusLabel"] = STATUS_LABELS.get(work.get("category"), {}).get(v["status"], v["status"])
-    v["coverUrl"] = ("/" + work["cover"]).replace("//", "/") if work.get("cover") else ""
-    exps = work.get("experiences") or []
-    v["experiences"] = sorted(exps, key=lambda e: (str(e.get("date") or ""), str(e.get("createdAt") or "")))
-    cur = effective_experience(work)
-    v["currentExperienceId"] = cur.get("id") if cur else None
-    v["lastExperienceAt"] = max([e.get("date") or "" for e in exps], default="")
+    v["coverUrl"] = cover_url(work)
+    v["currentExperienceId"] = current["id"] if current else None
+    v["lastExperienceAt"] = (current.get("date") or "") if current else ""
     links = work.get("seriesLinks") or []
     v["seriesLinks"] = links
     v["primarySeriesId"] = links[0]["id"] if links else None
@@ -4143,77 +4864,75 @@ def work_view(work):
 
 
 # ---------------------------------------------------------------- 系列
-def normalize_series(payload, existing=None):
-    apply_immersive_background({}, payload)
-    apply_bgm({}, payload)
-    s = existing or {}
-    s["id"] = s.get("id") or new_id("s_")
-    s["name"] = (payload.get("name") or s.get("name") or "").strip()
-    s["originalTitle"] = (payload.get("originalTitle", s.get("originalTitle")) or "").strip()
-    kind = payload.get("kind") or s.get("kind") or "mixed"
-    s["kind"] = kind if kind in SERIES_KINDS else "mixed"
-    s["summary"] = (payload.get("summary", s.get("summary")) or "").strip()
-    s["note"] = (payload.get("note", s.get("note")) or "").strip()
-    s["tags"] = [t for t in (payload.get("tags", s.get("tags")) or []) if t]
-    s["creators"] = [c for c in (payload.get("creators", s.get("creators")) or []) if c and c.get("name")]
-    s["source"] = payload.get("source") or s.get("source") or {"name": "manual", "label": "手动"}
-    s["infobox"] = [p for p in (payload.get("infobox", s.get("infobox")) or [])
-                    if p.get("key") and p.get("value")]
-    s["userFields"] = [p for p in (payload.get("userFields", s.get("userFields")) or [])
-                       if p.get("key") and p.get("value")]
-    cover = payload.get("cover")
-    if cover is None:
-        cover = payload.get("coverUrl")
-    if cover is None:
-        cover = s.get("cover")
-    if cover and not str(cover).startswith(("covers/", "/covers/")):
-        cover = save_cover(cover, referer=payload.get("coverReferer"),
-                           proxy=bool(payload.get("coverProxy"))) or ""
-    s["cover"] = cover or ""
-    s.setdefault("rating", None)
-    s.setdefault("ratingHistory", [])
-    s.setdefault("experiences", [])
-    raw_order = payload.get("memberOrder", s.get("memberOrder"))
-    if isinstance(raw_order, list):
-        seen_order, clean_order = set(), []
-        for wid in raw_order:
-            ws = str(wid or "").strip()
-            if ws and ws not in seen_order:
-                seen_order.add(ws)
-                clean_order.append(ws)
-        s["memberOrder"] = clean_order
-    s["createdAt"] = s.get("createdAt") or now_iso()
-    s["updatedAt"] = now_iso()
-    apply_immersive_background(s, payload)
-    apply_bgm(s, payload)
-    return s
+def update_member_order(series, *, added=(), removed=()):
+    """只维护已自定义的顺序。没有顺序的系列由视图按年份和标题排序。"""
+    order = series.get("memberOrder")
+    if order is None:
+        return
+    kept = [wid for wid in order if wid not in removed]
+    ordered = set(kept)
+    kept.extend(wid for wid in dict.fromkeys(added) if wid not in ordered)
+    if kept != order:
+        series["memberOrder"] = kept
+        series["updatedAt"] = now_iso()
 
 
-def series_view(s, lib):
+def related_series(lib, before, after):
+    """从作品端增删关联时，旧系列和新系列都要参与保存与刷新。"""
+    old = {link["id"] for link in before.get("seriesLinks", [])}
+    new = {link["id"] for link in after.get("seriesLinks", [])}
+    affected = old | new
+    items = [s for s in lib["series"] if s["id"] in affected]
+    for series in items:
+        if series["id"] not in new:
+            update_member_order(series, removed={before["id"]})
+        elif series["id"] not in old:
+            update_member_order(series, added=[after["id"]])
+    return items
+
+
+def series_member_index(lib, series_ids):
+    """一次扫描构建系列成员索引，避免批量生成视图时重复遍历全库。"""
+    members = {sid: [] for sid in series_ids}
+    if not members:
+        return members
+    for work in lib.get("works", []):
+        seen = set()
+        for link in work.get("seriesLinks") or []:
+            sid = link.get("id")
+            if sid not in members or sid in seen:
+                continue
+            # 旧档案的重复关联沿用第一条角色和必选标记。
+            seen.add(sid)
+            members[sid].append((work, link))
+    return members
+
+
+def series_views(lib, series):
+    index = series_member_index(lib, (item["id"] for item in series))
+    return [series_view(item, lib, index[item["id"]]) for item in series]
+
+
+def series_view(s, lib, linked_members=None):
     """系列视图：成员、分类分布、平均分、进度都由成员实时算出。"""
     members = []
-    for w in lib.get("works", []):
-        link = next((l for l in (w.get("seriesLinks") or []) if l.get("id") == s["id"]), None)
-        if not link:
-            continue
-        st = effective_status(w)
+    if linked_members is None:
+        linked_members = series_member_index(lib, [s["id"]])[s["id"]]
+    for w, link in linked_members:
+        current = effective_experience(w)
+        st = experience_status(current)
         cat = w.get("category") or "book"
         members.append({
             "id": w["id"], "title": w.get("title") or "", "category": cat,
-            "year": w.get("year") or "", "status": st,
+            "year": str(w.get("year") or ""), "status": st,
             "statusLabel": STATUS_LABELS.get(cat, {}).get(st, st),
             "rating": w.get("rating"),
-            "coverUrl": ("/" + w["cover"]).replace("//", "/") if w.get("cover") else "",
+            "coverUrl": cover_url(w),
             "role": link.get("role") or "main", "required": bool(link.get("required", True)),
-            "lastExperienceAt": max([e.get("date") or "" for e in (w.get("experiences") or [])], default=""),
+            "lastExperienceAt": (current.get("date") or "") if current else "",
         })
-    order_list = s.get("memberOrder") or []
-    if order_list:
-        order_index = {wid: idx for idx, wid in enumerate(order_list)}
-        default_pos = len(order_index)
-        members.sort(key=lambda m: (order_index.get(m["id"], default_pos), m.get("year") or "9999", m.get("title") or ""))
-    else:
-        members.sort(key=lambda m: (m.get("year") or "9999", m.get("title") or ""))
+    order_index = {wid: idx for idx, wid in enumerate(dict.fromkeys(s.get("memberOrder") or []))}
+    members.sort(key=lambda m: (order_index.get(m["id"], len(order_index)), m["year"] or "9999", m["title"]))
     total = len(members)
     cnt = {}
     for m in members:
@@ -4230,8 +4949,6 @@ def series_view(s, lib):
         base = "paused"
     elif dropped and dropped >= max(1, total // 2):
         base = "dropped"
-    elif cnt.get("planned", 0) == total:
-        base = "planned"
     else:
         base = "planned"
     mix = {}
@@ -4240,7 +4957,7 @@ def series_view(s, lib):
     rated = [m["rating"] for m in members if m["rating"] is not None]
     years = sorted({m["year"] for m in members if m.get("year")})
     v = dict(s)
-    v["coverUrl"] = ("/" + s["cover"]).replace("//", "/") if s.get("cover") else ""
+    v["coverUrl"] = cover_url(s)
     v["kindLabel"] = SERIES_KINDS.get(s.get("kind"), "")
     v["members"] = members
     v["memberCount"] = total
@@ -4255,8 +4972,7 @@ def series_view(s, lib):
     v["avgRating"] = round(sum(rated) / len(rated), 2) if rated else None
     v["ratedCount"] = len(rated)
     v["yearRange"] = (years[0] if len(years) == 1 else f"{years[0]} – {years[-1]}") if years else ""
-    v["experiences"] = sorted(s.get("experiences") or [],
-                              key=lambda e: (str(e.get("date") or ""), str(e.get("createdAt") or "")))
+    v["experiences"] = sorted(experience_records(s), key=experience_order)
     return v
 
 
@@ -4288,6 +5004,8 @@ class Handler(BaseHTTPRequestHandler):
             for k, v in extra_headers.items():
                 self.send_header(k, v)
         self.end_headers()
+        if self.command == "HEAD":
+            return
         try:
             self.wfile.write(body)
         except Exception:
@@ -4313,6 +5031,47 @@ class Handler(BaseHTTPRequestHandler):
         ctype = mimetypes.guess_type(path)[0] or "application/octet-stream"
         with open(path, "rb") as f:
             self._send(200, f.read(), ctype)
+
+    def serve_image(self, url):
+        preview = url.path == "/api/img"
+        if preview:
+            source = parse_qs(url.query).get("url", [""])[0]
+            path = cache_remote_image(source)
+        else:
+            name = unquote(url.path.removeprefix("/covers/"))
+
+        # 普通封面和预览按来源网址命名，原址可以换图。只有按内容命名的原图可长期复用。
+        immutable = not preview and re.fullmatch(r"background_[a-f0-9]{64}\.(?:png|jpe?g|webp|gif)", name)
+        cache = "private, max-age=31536000, immutable" if immutable else "private, no-cache"
+        validators = self.headers.get("If-None-Match", "").split(",")
+        body = None
+        # 读取期间避免素材整理移动文件；发送响应前释放锁，慢连接不会阻塞写入。
+        with _media_lock:
+            if not preview:
+                path = find_media("covers", name)
+            if path:
+                with open(path, "rb") as image:
+                    info = os.fstat(image.fileno())
+                    tag = f'"{info.st_ino:x}-{info.st_mtime_ns:x}-{info.st_size:x}"'
+                    matched = any(value.strip().removeprefix("W/") in ("*", tag) for value in validators)
+                    if not matched and self.command != "HEAD":
+                        body = image.read()
+        if not path:
+            if preview:
+                return self._send(502, "image unavailable", "text/plain; charset=utf-8")
+            return self._send(404, "not found", "text/plain; charset=utf-8")
+        self.send_response(304 if matched else 200)
+        self.send_header("Cache-Control", cache)
+        self.send_header("ETag", "W/" + tag)
+        if not matched:
+            self.send_header("Content-Type", mimetypes.guess_type(path)[0] or "application/octet-stream")
+            self.send_header("Content-Length", str(info.st_size))
+        self.end_headers()
+        if body is not None:
+            try:
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                pass
 
     def serve_audio(self, url, head=False):
         if not re.fullmatch(r"/audio/[a-f0-9]{64}\.mp3", url):
@@ -4364,7 +5123,10 @@ class Handler(BaseHTTPRequestHandler):
                 pass
 
     def do_HEAD(self):
-        return self.serve_audio(urlparse(self.path).path, head=True)
+        url = urlparse(self.path)
+        if url.path.startswith("/covers/") or url.path == "/api/img":
+            return self.serve_image(url)
+        return self.serve_audio(url.path, head=True)
 
     def handle_audio_upload(self):
         self.close_connection = True
@@ -4399,7 +5161,9 @@ class Handler(BaseHTTPRequestHandler):
             if p == "/api/upscale/status":
                 return self.send_json({"ok": True, **self.server.upscale.status()})
             if p == "/api/update/status":
-                return self.send_json({"ok": True, **update_release.update_state(update_release.state_dir(update_release.Path(BASE_DIR)))})
+                coordinator = getattr(self.server, "updater", None)
+                state = coordinator.status() if coordinator else update_release.update_state(update_release.state_dir(Path(BASE_DIR)))
+                return self.send_json({"ok": True, **state})
             if p == "/api/update/check":
                 coordinator = getattr(self.server, "updater", None)
                 if not coordinator:
@@ -4410,29 +5174,13 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send_json({"ok": False, "error": str(e)}, 503)
             if p in ("/", "/index.html"):
                 return self.serve_file(os.path.join(WEB_DIR, "index.html"))
-            if p.startswith("/covers/"):
-                with _media_lock:
-                    path = find_media("covers", unquote(p.removeprefix("/covers/")))
-                    if path:
-                        with open(path, "rb") as f:
-                            image = f.read()
-                if not path:
-                    return self._send(404, "not found", "text/plain; charset=utf-8")
-                return self._send(200, image, mimetypes.guess_type(path)[0] or "application/octet-stream")
+            if p.startswith("/covers/") or p == "/api/img":
+                return self.serve_image(u)
             if p.startswith("/audio/"):
                 return self.serve_audio(p)
             if p.startswith("/static/"):
                 return self.serve_file(os.path.join(WEB_DIR, os.path.basename(p)))
-            if p == "/api/img":
-                img_url = (qs.get("url") or [""])[0]
-                cached = cache_remote_image(img_url)
-                if not cached:
-                    self._send(502, "image unavailable", "text/plain; charset=utf-8")
-                    return
-                return self.serve_file(cached)
             if p == "/api/bootstrap":
-                health = library_health()
-                proxy = resolve_proxy()
                 file_version = read_version() or VERSION_UNKNOWN
                 common = {
                     # version 是本次运行加载的版本；versionFile 是磁盘上 VERSION 的当前内容。
@@ -4442,15 +5190,20 @@ class Handler(BaseHTTPRequestHandler):
                     "versionStale": file_version != VERSION,
                     "seriesKinds": SERIES_KINDS,
                     "seriesRoles": SERIES_ROLES,
-                    "proxyActive": proxy,
-                    "proxySource": _proxy_cache.get("source"),
+                    "proxyActive": None, "proxySource": None,
                     "categories": [{"key": k, "label": v["label"], "sources": v["sources"],
                                     "statuses": STATUS_LABELS[k]} for k, v in CATEGORIES.items()],
                     "sourceLabels": SOURCE_LABELS,
                 }
-                if health["state"] == "corrupt":
+                try:
+                    with _lock:
+                        lib = load_library()
+                        revision = library_revision()
+                        undo_available = bool(write_snapshots())
+                        backups = list_backups()
+                except LibraryCorrupt as error:
                     # 主档案坏了也照常返回 200，让界面能显示恢复入口；但所有写操作会被 409 拒绝。
-                    log_event("storage", "bootstrap", "corrupt", health.get("error_detail", ""), logging.ERROR)
+                    health = corrupt_library_info(error.__cause__ or error)
                     return self.send_json({**common,
                                            "dataState": "corrupt",
                                            "dataError": health.get("reason") or "主档案损坏",
@@ -4458,23 +5211,27 @@ class Handler(BaseHTTPRequestHandler):
                                                            "size": health.get("size", 0),
                                                            "mtime": health.get("mtime", "")},
                                            "works": [], "series": [],
-                                           "settings": default_library()["settings"],
+                                           "settings": default_settings(),
                                            "backups": list_backups(),
                                            "undoAvailable": False})
-                lib = load_library()
-                return self.send_json({**common,
+                settings = lib["settings"]
+                proxy, source = proxy_state(settings.get("proxy"), settings.get("proxy_port"))
+                return self.send_json({**common, "proxyActive": proxy, "proxySource": source,
                                        "dataState": "normal",
+                                       "revision": revision,
                                        "works": [work_view(w) for w in lib["works"]],
-                                       "series": [series_view(s, lib) for s in lib["series"]],
+                                       "series": series_views(lib, lib["series"]),
                                        "settings": lib["settings"],
-                                       "backups": list_backups(),
-                                       "undoAvailable": bool(write_snapshots())})
+                                       "backups": backups,
+                                       "undoAvailable": undo_available})
             if p == "/api/export":
                 return self.handle_export(bool(qs.get("covers", ["0"])[0] in ("1", "true")))
             if p == "/api/template.csv":
                 return self.handle_template()
             if p == "/api/backups":
-                return self.send_json({"ok": True, "backups": list_backups()})
+                with _lock:
+                    backups = list_backups(strict=True)
+                return self.send_json({"ok": True, "backups": backups})
             if p == "/api/media-cleanup":
                 return self.handle_media_cleanup()
             self._send(404, json.dumps({"ok": False, "error": "not found"}), "application/json")
@@ -4521,6 +5278,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send_json({"ok": False, "error": str(e)}, 409)
             if p == "/api/audio":
                 return self.handle_audio_upload()
+            if p == "/api/import" and self.headers.get_content_type() == "application/zip":
+                return self.handle_import_zip(self.headers.get("X-Import-Mode", "merge"))
             if p == "/api/backgrounds/local":
                 length = int(self.headers.get("Content-Length") or 0)
                 if length <= 0 or length > BACKGROUND_IMAGE_LIMIT:
@@ -4560,8 +5319,7 @@ class Handler(BaseHTTPRequestHandler):
             if p == "/api/import-records":
                 return self.handle_import_records(body)
             if p == "/api/import":
-                with _lock:
-                    return self.handle_import(body)
+                return self.handle_import(body)
             if p == "/api/clear-data":
                 return self.handle_clear_data(body)
             if p == "/api/settings":
@@ -4578,7 +5336,8 @@ class Handler(BaseHTTPRequestHandler):
                 with _lock:
                     return self.handle_restore(body)
             if p == "/api/backups/preview":
-                return self.handle_backup_preview(body)
+                with _lock:
+                    return self.handle_backup_preview(body)
             if p == "/api/recover/new-start":
                 with _lock:
                     return self.handle_recover_new_start(body)
@@ -4586,11 +5345,14 @@ class Handler(BaseHTTPRequestHandler):
                 with _lock:
                     return self.handle_undo(body)
             if p == "/api/proxy/check":
-                val = resolve_proxy(force=True)
-                return self.send_json({"ok": True, "proxy": val, "state": "连通" if val else "未探测到可用代理"})
-            m = re.match(r"^/api/works/([^/]+)/(rating|experience)$", p)
+                val = resolve_proxy(force=not body.get("useCache"))
+                state = "连通" if val else "未探测到可用代理"
+                if not val and proxy_state(*proxy_settings())[1] == "direct":
+                    state = "直连"
+                return self.send_json({"ok": True, "proxy": val, "state": state})
+            m = re.fullmatch(r"/api/(works|series)/([^/]+)/(rating|experience)", p)
             if m:
-                return self.handle_work_action(m.group(1), m.group(2), body)
+                return self.handle_record_action(*map(unquote, m.groups()), body)
             m = re.match(r"^/api/works/([^/]+)/series$", p)
             if m:
                 return self.handle_work_series(m.group(1), body)
@@ -4599,9 +5361,6 @@ class Handler(BaseHTTPRequestHandler):
                 return self.handle_work_refill(m.group(1), body)
             if p == "/api/series":
                 return self.handle_series_create(body)
-            m = re.match(r"^/api/series/([^/]+)/(rating|experience)$", p)
-            if m:
-                return self.handle_series_action(m.group(1), m.group(2), body)
             m = re.match(r"^/api/series/([^/]+)/members$", p)
             if m:
                 return self.handle_series_members(m.group(1), body)
@@ -4636,6 +5395,9 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json({"ok": False, "error": f"{type(e).__name__}: {e}"}, 500)
 
     def _patch(self, u, body):
+        match = re.fullmatch(r"/api/(works|series)/([^/]+)/experience/([^/]+)", u.path)
+        if match:
+            return self.handle_experience_edit(*map(unquote, match.groups()), body)
         m = re.match(r"^/api/series/([^/]+)/members/([^/]+)$", u.path)
         if m:
             return self.handle_series_member_update(m.group(1), m.group(2), body)
@@ -4651,24 +5413,59 @@ class Handler(BaseHTTPRequestHandler):
             existing = next((w for w in lib["works"] if w["id"] == wid), None)
         if existing is None:
             return self.send_json({"ok": False, "error": "not found"}, 404)
-        merged = dict(existing)
-        merged.update({k: v for k, v in body.items() if k not in ("id", "createdAt")})
+        changes = {k: v for k, v in body.items() if k not in ("id", "createdAt", "ratingRef", "ratingMeta")}
+        apply_source_rating(changes, body)
         # 封面下载可能耗时，放在锁外面，避免保存封面时把评分/经历等写入一起堵住
-        work = normalize_work(merged, existing=existing)
+        work = normalize_work({**existing, **changes}, existing=dict(existing))
         with _lock:
             lib = load_library()
             for i, w in enumerate(lib["works"]):
                 if w["id"] == wid:
                     # 下载封面期间可能有评分/经历写入，基于最新记录再归一化一次，
                     # 此时封面已是本地路径，不会再发起网络请求。
-                    merged2 = dict(w)
-                    merged2.update({k: v for k, v in body.items() if k not in ("id", "createdAt")})
-                    merged2["cover"] = work.get("cover") or w.get("cover") or ""
-                    final = normalize_work(merged2, existing=w)
+                    merged = {**w, **changes}
+                    if work.get("cover") != existing.get("cover"):
+                        merged["cover"] = work["cover"]
+                    else:
+                        merged["cover"] = w.get("cover") or ""
+                    final = normalize_work(merged, existing=dict(w))
                     lib["works"][i] = final
-                    save_library(lib)
-                    return self.send_json({"ok": True, "work": work_view(lib["works"][i])})
+                    return self.save_work_change(lib, final, changed_media_keys(lib, w, final), previous=w)
         return self.send_json({"ok": False, "error": "not found"}, 404)
+
+    def save_work_change(self, lib, work, media_keys, *, previous=None):
+        items = related_series(lib, previous if previous is not None else work, work)
+        revisions = save_library(lib, media_keys=media_keys)
+        related = series_views(lib, items)
+        return self.send_json({"ok": True, "work": work_view(work), "relatedSeries": related, **revisions})
+
+    def handle_experience_edit(self, collection, owner_id, record_id, body):
+        if not isinstance(body, dict) or not (body.keys() & {"content", "status"}):
+            raise ValueError("请填写经历内容或选择状态")
+        with _lock:
+            lib = load_library()
+            owner = next((item for item in lib[collection] if item["id"] == owner_id), None)
+            records = experience_records(owner) if owner else []
+            entry = next((record for record in records if record["id"] == record_id), None)
+            if entry is None:
+                return self.send_json({"ok": False, "error": "找不到这条经历，请刷新后重试"}, 404)
+            original = body.get("original", {})
+            if not isinstance(original, dict):
+                raise ValueError("原经历格式不正确")
+            if "content" in body and not isinstance(body["content"], str):
+                raise ValueError("经历内容必须是文本")
+            status = body.get("status")
+            if "status" in body and status not in STATUS_ORDER and not (collection == "series" and status == ""):
+                raise ValueError("状态不合法")
+            # 仅原位修正正文和状态。日期、首次添加时间、同日顺序与配图均取自原记录。
+            for key in ("content", "status"):
+                if key not in body:
+                    continue
+                if key in original and original[key] != entry.get(key, ""):
+                    return self.send_json({"ok": False, "error": "这条经历已在其他窗口修改，请复制你的改动并刷新后重试"}, 409)
+                entry[key] = body[key].strip()
+            owner["experiences"] = records
+            return self.save_record_change(lib, collection, owner, set())
 
     def do_DELETE(self):
         coordinator = getattr(self.server, "updater", None)
@@ -4688,9 +5485,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def _delete(self, u):
         m = re.match(r"^/api/works/([^/]+)$", u.path)
-        m2 = re.match(r"^/api/works/([^/]+)/experience/([^/]+)$", u.path)
+        experience = re.fullmatch(r"/api/(works|series)/([^/]+)/experience/([^/]+)", u.path)
         ms = re.match(r"^/api/series/([^/]+)$", u.path)
-        ms2 = re.match(r"^/api/series/([^/]+)/experience/([^/]+)$", u.path)
         ms3 = re.match(r"^/api/series/([^/]+)/members/([^/]+)$", u.path)
         with _lock:
             lib = load_library()
@@ -4700,44 +5496,39 @@ class Handler(BaseHTTPRequestHandler):
                     if w["id"] == wid:
                         w["seriesLinks"] = [l for l in (w.get("seriesLinks") or []) if l.get("id") != sid]
                         w["updatedAt"] = now_iso()
-                for s in lib.get("series", []):
-                    if s["id"] == sid and isinstance(s.get("memberOrder"), list):
-                        s["memberOrder"] = [x for x in s["memberOrder"] if x != wid]
-                        s["updatedAt"] = now_iso()
-                save_library(lib)
-                return self.send_series(lib, sid)
-            if ms2:
                 for s in lib["series"]:
-                    if s["id"] == ms2.group(1):
-                        s["experiences"] = [e for e in (s.get("experiences") or []) if e.get("id") != ms2.group(2)]
-                        s["updatedAt"] = now_iso()
-                        save_library(lib)
-                        return self.send_series(lib, s["id"])
-                return self.send_json({"ok": False, "error": "not found"}, 404)
+                    if s["id"] == sid:
+                        update_member_order(s, removed={wid})
+                return self.save_member_changes(lib, sid, {wid})
+            if experience:
+                collection, ident, record_id = map(unquote, experience.groups())
+                owner = next((item for item in lib[collection] if item["id"] == ident), None)
+                records = experience_records(owner) if owner else []
+                kept = [entry for entry in records if entry["id"] != record_id]
+                if len(kept) == len(records):
+                    return self.send_json({"ok": False, "error": "找不到这条经历，请刷新后重试"}, 404)
+                before = dict(owner)
+                owner["experiences"] = kept
+                owner["updatedAt"] = now_iso()
+                return self.save_record_change(lib, collection, owner, changed_media_keys(lib, before, owner))
             if ms:
+                keys = series_media_keys(lib, {ms.group(1)})
                 before = len(lib["series"])
                 lib["series"] = [s for s in lib["series"] if s["id"] != ms.group(1)]
                 if len(lib["series"]) == before:
                     return self.send_json({"ok": False, "error": "not found"}, 404)
                 for w in lib["works"]:
                     w["seriesLinks"] = [l for l in (w.get("seriesLinks") or []) if l.get("id") != ms.group(1)]
-                save_library(lib)
+                save_library(lib, media_keys=keys)
                 return self.send_json({"ok": True, "works": [work_view(w) for w in lib["works"]]})
-            if m2:
-                for w in lib["works"]:
-                    if w["id"] == m2.group(1):
-                        w["experiences"] = [e for e in w.get("experiences", []) if e.get("id") != m2.group(2)]
-                        w["updatedAt"] = now_iso()
-                        save_library(lib)
-                        return self.send_json({"ok": True, "work": work_view(w)})
-                return self.send_json({"ok": False, "error": "not found"}, 404)
             if m:
-                before = len(lib["works"])
-                lib["works"] = [w for w in lib["works"] if w["id"] != m.group(1)]
-                if len(lib["works"]) == before:
+                deleted = next((w for w in lib["works"] if w["id"] == m.group(1)), None)
+                if deleted is None:
                     return self.send_json({"ok": False, "error": "not found"}, 404)
-                save_library(lib)
-                return self.send_json({"ok": True})
+                lib["works"] = [w for w in lib["works"] if w["id"] != m.group(1)]
+                items = related_series(lib, deleted, {})
+                revisions = save_library(lib, media_keys=changed_media_keys(lib, deleted, {}))
+                return self.send_json({"ok": True, "relatedSeries": series_views(lib, items), **revisions})
         self._send(404, "{}", "application/json")
 
     # --- 业务处理
@@ -4767,7 +5558,9 @@ class Handler(BaseHTTPRequestHandler):
         if not kw:
             return self.send_json({"ok": False, "error": "请输入关键词"}, 400)
         cat_filter = body.get("categories")
-        cat_keys = [c for c in cat_filter if c in CATEGORIES] if isinstance(cat_filter, list) and cat_filter else list(CATEGORIES.keys())
+        cat_keys = list(CATEGORIES)
+        if isinstance(cat_filter, list) and cat_filter:
+            cat_keys = [cat for cat in CATEGORIES if cat in cat_filter]
         search_fns = {
             "bangumi": bangumi_search, "douban": douban_search, "weread": weread_search,
             "steam": steam_search, "bilibili": bilibili_search, "cinemeta": cinemeta_search,
@@ -4780,27 +5573,64 @@ class Handler(BaseHTTPRequestHandler):
                 if fn:
                     tasks.append((cat, src, fn))
 
+        batch = SearchBatch()
+        futures = {_search_workers.submit(batch.run, fn, kw, cat): (cat, src) for cat, src, fn in tasks}
+        pending = set(futures)
+        stream = self.headers.get("Accept") == "application/x-ndjson"
         try:
-            resolve_proxy()
-        except Exception:
+            if stream:
+                self.close_connection = True
+                self.send_response(200)
+                self.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                last_send = time.monotonic()
+            while True:
+                remaining = max(0, batch.deadline - time.monotonic())
+                # 聚合短时间内完成的来源，避免连续重绘。普通 JSON 调用仍只返回最终结果。
+                done, pending = concurrent.futures.wait(pending, timeout=min(0.15, remaining) if stream else remaining)
+                final = not pending or time.monotonic() >= batch.deadline
+                if final or done:
+                    result = self.search_results(kw, futures, pending, final)
+                    if not stream:
+                        return self.send_json(result)
+                    self.wfile.write((json.dumps(result, ensure_ascii=False) + "\n").encode("utf-8"))
+                    last_send = time.monotonic()
+                elif stream and time.monotonic() - last_send >= 1:
+                    # 等待慢源时也能发现浏览器已取消，停止排队和后续重试。
+                    self.wfile.write(b"\n")
+                    last_send = time.monotonic()
+                if final:
+                    break
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError):
             pass
-        ex = concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(tasks)))
-        futures = {ex.submit(fn, kw, cat): (cat, src) for cat, src, fn in tasks}
-        done, not_done = concurrent.futures.wait(futures.keys(), timeout=10)
-        for fut in not_done:
-            fut.cancel()
-        ex.shutdown(wait=False)
+        finally:
+            batch.deadline = 0
+            for future in pending:
+                future.cancel()
 
+    @staticmethod
+    def search_results(kw, futures, pending, final):
         items, errors = [], []
         cat_rank = {k: idx for idx, k in enumerate(CATEGORIES.keys())}
         q_norm = _norm_title(kw)
 
-        for fut in done:
-            cat, src = futures[fut]
+        timeouts = 0
+        for fut, (cat, src) in futures.items():
+            if fut in pending and not final:
+                continue
             cat_label = CATEGORIES.get(cat, {}).get("label", cat)
             src_label = SOURCE_LABELS.get(src, src)
             try:
+                if fut in pending:
+                    raise TimeoutError()
                 raw_items = fut.result() or []
+            except TimeoutError:
+                timeouts += 1
+                errors.append({"category": cat, "categoryLabel": cat_label, "source": src,
+                               "sourceLabel": src_label, "error": "响应超时"})
+                continue
             except HTTPError as e:
                 errors.append({"category": cat, "categoryLabel": cat_label, "source": src,
                                "sourceLabel": src_label, "error": f"HTTP {e.code}"})
@@ -4825,16 +5655,6 @@ class Handler(BaseHTTPRequestHandler):
                 row["sourceLabel"] = src_label
                 items.append(row)
 
-        for fut in not_done:
-            cat, src = futures[fut]
-            errors.append({
-                "category": cat,
-                "categoryLabel": CATEGORIES.get(cat, {}).get("label", cat),
-                "source": src,
-                "sourceLabel": SOURCE_LABELS.get(src, src),
-                "error": "响应超时",
-            })
-
         def _score_row(it):
             t_norm = _norm_title(it.get("title"))
             sub_norm = _norm_title(it.get("subtitle"))
@@ -4853,18 +5673,19 @@ class Handler(BaseHTTPRequestHandler):
 
         items.sort(key=_score_row)
         errors.sort(key=lambda e: (cat_rank.get(e["category"], 99), e["source"]))
-        return self.send_json({
+        return {
             "ok": True,
             "keyword": kw,
             "items": items,
             "errors": errors,
             "stats": {
                 "total": len(items),
-                "sourcesQueried": len(tasks),
+                "sourcesQueried": len(futures),
                 "sourcesFailed": len(errors),
-                "timedOut": len(not_done),
+                "timedOut": timeouts,
+                "pending": 0 if final else len(pending),
             },
-        })
+        }
 
     def handle_resolve(self, body):
         source = body.get("source")
@@ -4912,6 +5733,7 @@ class Handler(BaseHTTPRequestHandler):
                 rating=body.get("rating"),
                 first_experience=body.get("firstExperience"),
                 mode=body.get("mode") or "merge",
+                confirmed_change=body.get("confirmedChange"),
             )
         except ValueError as e:
             return self.send_json({"ok": False, "error": str(e)}, 400)
@@ -5002,80 +5824,58 @@ class Handler(BaseHTTPRequestHandler):
         category = body.get("category") or draft.get("category")
         payload = dict(draft)
         payload["category"] = category
-        work = normalize_work(payload)
-        if not work["title"]:
+        if not (draft.get("title") or "").strip():
             return self.send_json({"ok": False, "error": "标题不能为空"}, 400)
-        score = draft.get("rating")
-        if score not in (None, ""):
-            try:
-                score = round(float(score) * 2) / 2
-                work["rating"] = max(0, min(10, score))
-                work["ratingHistory"].append({"at": now_iso(), "score": work["rating"],
-                                              "prev": None, "reason": "初始评分"})
-            except Exception:
-                work["rating"] = None
         first = draft.get("firstExperience") or {}
+        if not isinstance(first, dict) or (first.get("status") and first["status"] not in STATUS_ORDER):
+            raise ValueError("第一条经历格式或状态不合法")
+        first_date = record_date(first.get("date"), draft["title"])
+        if first.get("content") is not None and not isinstance(first["content"], str):
+            raise ValueError("经历内容必须是文本")
+        work = normalize_work(payload)
+        score = optional_score(draft.get("rating"))
+        if score is not None:
+            record_rating(work, score, "初始评分")
         if first.get("status") or first.get("content"):
-            work["experiences"].append({
-                "id": new_id("e_"),
-                "date": first.get("date") or datetime.now().strftime("%Y-%m-%d"),
-                "content": (first.get("content") or "").strip(),
-                "status": first.get("status") or "planned",
-                "createdAt": now_iso(),
-            })
+            work["experiences"].append(make_experience(
+                first_date or datetime.now().strftime("%Y-%m-%d"), first.get("status") or "planned",
+                first.get("content") or ""))
         with _lock:
             lib = load_library()
             lib["works"].append(work)
-            save_library(lib)
-        return self.send_json({"ok": True, "work": work_view(work)})
+            return self.save_work_change(lib, work, changed_media_keys(lib, {}, work), previous={})
 
-    def handle_work_action(self, wid, action, body):
+    def save_record_change(self, lib, collection, owner, media_keys):
+        if collection == "works":
+            return self.save_work_change(lib, owner, media_keys)
+        revisions = save_library(lib, media_keys=media_keys)
+        return self.send_json({"ok": True, "series": series_view(owner, lib), **revisions})
+
+    def handle_record_action(self, collection, ident, action, body):
         with _lock:
             lib = load_library()
-            for i, w in enumerate(lib["works"]):
-                if w["id"] != wid:
-                    continue
-                if action == "rating":
-                    try:
-                        score = round(float(body.get("score")) * 2) / 2
-                    except Exception:
-                        return self.send_json({"ok": False, "error": "分数格式不正确"}, 400)
-                    score = max(0, min(10, score))
-                    prev = w.get("rating")
-                    if prev is not None and abs(prev - score) < 1e-9:
-                        return self.send_json({"ok": False, "error": "与当前分数相同，未记录"}, 200)
-                    w["rating"] = score
-                    w.setdefault("ratingHistory", []).append({
-                        "at": now_iso(), "score": score, "prev": prev,
-                        "reason": (body.get("reason") or "").strip(),
-                    })
-                elif action == "experience":
-                    status = body.get("status") or "active"
-                    if status not in STATUS_ORDER:
-                        return self.send_json({"ok": False, "error": "状态不合法"}, 400)
-                    content = (body.get("content") or "").strip()
-                    images = experience_image_urls(body.get("imageUrls", []))
-                    if not content and not images and not body.get("date"):
-                        return self.send_json({"ok": False, "error": "经历内容不能为空"}, 400)
-                    record = {
-                        "id": new_id("e_"),
-                        "date": body.get("date") or datetime.now().strftime("%Y-%m-%d"),
-                        "content": content, "status": status, "createdAt": now_iso(),
-                    }
-                    if images:
-                        record["imageUrls"] = images
-                    w.setdefault("experiences", []).append(record)
-                w["updatedAt"] = now_iso()
-                save_library(lib)
-                return self.send_json({"ok": True, "work": work_view(w)})
-        return self.send_json({"ok": False, "error": "not found"}, 404)
+            owner = next((item for item in lib[collection] if item["id"] == ident), None)
+            if owner is None:
+                return self.send_json({"ok": False, "error": "not found"}, 404)
+            if action == "rating":
+                score = rating_score(body.get("score"))
+                if not record_rating(owner, score, body.get("reason") or ""):
+                    return self.send_json({"ok": False, "error": "与当前分数相同，未记录"})
+                media_keys = set()
+            else:
+                media_keys = add_experience(owner, body, series=collection == "series")
+            owner["updatedAt"] = now_iso()
+            return self.save_record_change(lib, collection, owner, media_keys)
 
     # --- 系列
-    def send_series(self, lib, sid):
-        for s in lib.get("series", []):
-            if s["id"] == sid:
-                return self.send_json({"ok": True, "series": series_view(s, lib)})
-        return self.send_json({"ok": False, "error": "not found"}, 404)
+    def save_member_changes(self, lib, sid, work_ids, *, role_only=False):
+        series = next((s for s in lib["series"] if s["id"] == sid), None)
+        if not series:
+            return self.send_json({"ok": False, "error": "not found"}, 404)
+        keys = set() if role_only else series_media_keys(lib, {sid})
+        revisions = save_library(lib, media_keys=keys)
+        works = [work_view(w) for w in lib["works"] if w["id"] in work_ids]
+        return self.send_json({"ok": True, "series": series_view(series, lib), "changedWorks": works, **revisions})
 
     def handle_series_create(self, body):
         payload = body.get("draft") or body
@@ -5085,7 +5885,7 @@ class Handler(BaseHTTPRequestHandler):
         with _lock:
             lib = load_library()
             lib["series"].append(s)
-            save_library(lib)
+            save_library(lib, media_keys=item_media_references(s))
             return self.send_json({"ok": True, "series": series_view(s, lib)})
 
     def handle_series_update(self, sid, body):
@@ -5096,72 +5896,30 @@ class Handler(BaseHTTPRequestHandler):
                     continue
                 merged = dict(s)
                 merged.update({k: v for k, v in body.items() if k not in ("id", "createdAt")})
-                lib["series"][i] = normalize_series(merged, existing=s)
-                save_library(lib)
-                return self.send_json({"ok": True, "series": series_view(lib["series"][i], lib)})
-        return self.send_json({"ok": False, "error": "not found"}, 404)
-
-    def handle_series_action(self, sid, action, body):
-        with _lock:
-            lib = load_library()
-            for s in lib["series"]:
-                if s["id"] != sid:
-                    continue
-                if action == "rating":
-                    try:
-                        score = round(float(body.get("score")) * 2) / 2
-                    except Exception:
-                        return self.send_json({"ok": False, "error": "分数格式不正确"}, 400)
-                    score = max(0, min(10, score))
-                    prev = s.get("rating")
-                    if prev is not None and abs(prev - score) < 1e-9:
-                        return self.send_json({"ok": False, "error": "与当前分数相同，未记录"}, 200)
-                    s["rating"] = score
-                    s.setdefault("ratingHistory", []).append({
-                        "at": now_iso(), "score": score, "prev": prev,
-                        "reason": (body.get("reason") or "").strip(),
-                    })
-                elif action == "experience":
-                    content = (body.get("content") or "").strip()
-                    if not content and not body.get("date"):
-                        return self.send_json({"ok": False, "error": "经历内容不能为空"}, 400)
-                    st = body.get("status") or ""
-                    if st and st not in STATUS_ORDER:
-                        return self.send_json({"ok": False, "error": "状态不合法"}, 400)
-                    s.setdefault("experiences", []).append({
-                        "id": new_id("se_"),
-                        "date": body.get("date") or datetime.now().strftime("%Y-%m-%d"),
-                        "content": content, "status": st, "createdAt": now_iso(),
-                    })
-                s["updatedAt"] = now_iso()
-                save_library(lib)
-                return self.send_json({"ok": True, "series": series_view(s, lib)})
+                lib["series"][i] = normalize_series(merged, existing=dict(s))
+                revisions = save_library(lib, media_keys=changed_media_keys(lib, s, lib["series"][i]))
+                return self.send_json({"ok": True, "series": series_view(lib["series"][i], lib), **revisions})
         return self.send_json({"ok": False, "error": "not found"}, 404)
 
     def handle_series_members(self, sid, body):
-        ids = [i for i in (body.get("workIds") or []) if i]
+        ids = body.get("workIds", [])
+        if not isinstance(ids, list) or not all(isinstance(wid, str) and wid.strip() for wid in ids):
+            raise ValueError("成员作品必须是有效 ID 列表")
+        work_ids = set(ids)
         role = body.get("role") if body.get("role") in SERIES_ROLES else "main"
         with _lock:
             lib = load_library()
-            if not any(s["id"] == sid for s in lib["series"]):
+            series = next((s for s in lib["series"] if s["id"] == sid), None)
+            if not series:
                 return self.send_json({"ok": False, "error": "系列不存在"}, 404)
-            for w in lib["works"]:
-                if w["id"] not in ids:
-                    continue
-                links = w.get("seriesLinks") or []
-                if any(l.get("id") == sid for l in links):
-                    continue
-                links.append({"id": sid, "role": role, "required": True})
-                w["seriesLinks"] = links
-                w["updatedAt"] = now_iso()
-            for s in lib["series"]:
-                if s["id"] == sid and isinstance(s.get("memberOrder"), list):
-                    for wid in ids:
-                        if wid not in s["memberOrder"]:
-                            s["memberOrder"].append(wid)
-                    s["updatedAt"] = now_iso()
-            save_library(lib)
-            return self.send_series(lib, sid)
+            existing = {w["id"]: w for w in lib["works"] if w["id"] in work_ids}
+            for work in existing.values():
+                links = work["seriesLinks"]
+                if not any(link["id"] == sid for link in links):
+                    links.append({"id": sid, "role": role, "required": True})
+                    work["updatedAt"] = now_iso()
+            update_member_order(series, added=(wid for wid in ids if wid in existing))
+            return self.save_member_changes(lib, sid, work_ids)
 
     def handle_series_member_update(self, sid, wid, body):
         role = body.get("role")
@@ -5182,8 +5940,7 @@ class Handler(BaseHTTPRequestHandler):
             if "required" in body:
                 link["required"] = bool(body.get("required"))
             target_work["updatedAt"] = now_iso()
-            save_library(lib)
-            return self.send_series(lib, sid)
+            return self.save_member_changes(lib, sid, {wid}, role_only=True)
 
     def handle_work_series(self, wid, body):
         links = body.get("links") or []
@@ -5193,20 +5950,10 @@ class Handler(BaseHTTPRequestHandler):
             for w in lib["works"]:
                 if w["id"] != wid:
                     continue
-                clean = []
-                for lk in links:
-                    sid = (lk or {}).get("id")
-                    if sid not in sids or any(c["id"] == sid for c in clean):
-                        continue
-                    clean.append({
-                        "id": sid,
-                        "role": lk.get("role") if lk.get("role") in SERIES_ROLES else "main",
-                        "required": bool(lk.get("required", True)),
-                    })
-                w["seriesLinks"] = clean
+                before = dict(w)
+                w["seriesLinks"] = normalize_series_links(links, sids)
                 w["updatedAt"] = now_iso()
-                save_library(lib)
-                return self.send_json({"ok": True, "work": work_view(w)})
+                return self.save_work_change(lib, w, changed_media_keys(lib, before, w), previous=before)
         return self.send_json({"ok": False, "error": "not found"}, 404)
 
     # --- 重新获取作品信息（保留评分、经历、我的字段）
@@ -5219,17 +5966,11 @@ class Handler(BaseHTTPRequestHandler):
             for i, w in enumerate(lib["works"]):
                 if w["id"] != wid:
                     continue
-                merged = dict(w)
-                for k in ("title", "originalTitle", "aliases", "year", "tags", "summary",
-                          "creators", "infobox", "source"):
-                    v = draft.get(k)
-                    if v not in (None, "", [], {}):
-                        merged[k] = v
-                cover = draft.get("coverUrl") or draft.get("cover")
-                if cover:
-                    merged["cover"] = cover
-                lib["works"][i] = normalize_work(merged, existing=w)
-                save_library(lib)
+                merged = merge_work_details(w, draft, overwrite=True)
+                if draft.get("infobox"):
+                    merged["infobox"] = draft["infobox"]
+                lib["works"][i] = normalize_work(merged, existing=dict(w))
+                save_library(lib, media_keys=changed_media_keys(lib, w, lib["works"][i]))
                 return self.send_json({
                     "ok": True, "work": work_view(lib["works"][i]),
                     "kept": {"rating": lib["works"][i].get("rating"),
@@ -5251,62 +5992,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({"ok": False, "error": "没有解析到条目。检查表头是否为「标题 / 分类 / 经历日期 / 经历状态 / 经历内容」"}, 400)
         with _lock:
             lib = load_library()
-            created = updated = exp_added = 0
-            for g in groups:
-                title, cat = g["title"], g["category"]
-                target = next((w for w in lib["works"]
-                               if (w.get("title") or "").strip() == title and w.get("category") == cat), None)
-                if target is None:
-                    target = normalize_work({
-                        "category": cat, "title": title,
-                        "originalTitle": g.get("originalTitle") or "",
-                        "year": g.get("year") or "",
-                        "tags": g.get("tags") or [],
-                        "summary": g.get("summary") or "",
-                        "source": {"name": "manual", "label": "导入"},
-                    })
-                    lib["works"].append(target)
-                    created += 1
-                else:
-                    updated += 1
-                    if not target.get("year") and g.get("year"):
-                        target["year"] = g["year"]
-                    if not target.get("summary") and g.get("summary"):
-                        target["summary"] = g["summary"]
-                    if not (target.get("tags") or []) and g.get("tags"):
-                        target["tags"] = g["tags"]
-                uf_keys = {p.get("key") for p in (target.get("userFields") or [])}
-                for k, v in (g.get("userFields") or {}).items():
-                    if k not in uf_keys:
-                        target.setdefault("userFields", []).append({"key": k, "value": v})
-                        uf_keys.add(k)
-                if g.get("rating") not in (None, ""):
-                    try:
-                        score = max(0, min(10, round(float(g["rating"]) * 2) / 2))
-                    except Exception:
-                        score = None
-                    if score is not None and target.get("rating") is None:
-                        target["rating"] = score
-                        target.setdefault("ratingHistory", []).append({
-                            "at": now_iso(), "score": score, "prev": None, "reason": "导入初评"})
-                seen = {(e.get("date") or "", (e.get("content") or "").strip())
-                        for e in (target.get("experiences") or [])}
-                for e in g["experiences"]:
-                    key = (e["date"] or "", e["content"] or "")
-                    if key in seen:
-                        continue
-                    target.setdefault("experiences", []).append({
-                        "id": new_id("e_"), "date": e["date"] or "",
-                        "content": e["content"] or "", "status": e["status"] or "active",
-                        "createdAt": now_iso(),
-                    })
-                    seen.add(key)
-                    exp_added += 1
-                target["updatedAt"] = now_iso()
-            save_library(lib)
-            total = len(lib["works"])
-        return self.send_json({"ok": True, "created": created, "updated": updated,
-                               "experiences": exp_added, "works": total})
+            result = import_records(lib, groups)
+        return self.send_json(result)
 
     def handle_template(self):
         rows = [
@@ -5325,118 +6012,79 @@ class Handler(BaseHTTPRequestHandler):
 
     def handle_export(self, with_covers):
         if not with_covers:
-            lib = load_library()
+            with _lock:
+                lib = load_library()
             payload = json.dumps(lib, ensure_ascii=False, indent=1).encode("utf-8")
             name = f"archive_{datetime.now().strftime('%Y%m%d_%H%M')}.json"
             return self._send(200, payload, "application/json; charset=utf-8",
                               {"Content-Disposition": f'attachment; filename="{quote(name)}"'})
-        buf = io.BytesIO()
-        with _lock, _media_lock, zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
-            lib = load_library()
-            z.writestr("library.json", json.dumps(lib, ensure_ascii=False, indent=1))
-            add_images_to_zip(z, lib)
-            add_audio_to_zip(z, lib)
-        name = f"archive_with_covers_{datetime.now().strftime('%Y%m%d_%H%M')}.zip"
-        return self._send(200, buf.getvalue(), "application/zip",
-                          {"Content-Disposition": f'attachment; filename="{quote(name)}"'})
+        with tempfile.TemporaryFile() as output:
+            with _lock, _media_lock:
+                write_backup_zip(output, load_library())
+            length = output.tell()
+            output.seek(0)
+            name = f"archive_with_covers_{datetime.now():%Y%m%d_%H%M}.zip"
+            self.send_response(200)
+            self.send_header("Content-Type", "application/zip")
+            self.send_header("Content-Length", str(length))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Disposition", f'attachment; filename="{name}"')
+            self.end_headers()
+            try:
+                shutil.copyfileobj(output, self.wfile, ZIP_CHUNK_SIZE)
+            except OSError:
+                self.close_connection = True
+
+    def handle_import_zip(self, mode):
+        remaining = int(self.headers.get("Content-Length") or 0)
+        if remaining <= 0 or mode not in ("merge", "replace"):
+            self.close_connection = True
+            raise ValueError("ZIP 文件为空或导入方式不正确")
+        # 上传阶段不占用档案锁，完整接收后再进入导入事务。
+        with tempfile.TemporaryFile() as upload:
+            try:
+                while remaining:
+                    chunk = self.rfile.read(min(ZIP_CHUNK_SIZE, remaining))
+                    if not chunk:
+                        raise ValueError("ZIP 上传不完整，请重试")
+                    upload.write(chunk)
+                    remaining -= len(chunk)
+            finally:
+                if remaining:
+                    self.close_connection = True
+            upload.seek(0)
+            result = import_zip(upload, mode)
+        return self.send_json(result)
 
     def handle_import(self, body):
         data = body.get("data")
         mode = body.get("mode") or "merge"
-        cover_cnt = 0
-        audio_before = {name for _, name, _, _ in iter_media("audio")}
         if body.get("zip"):
             b64 = body["zip"]
             if isinstance(b64, str) and b64.startswith("data:") and "," in b64:
                 b64 = b64.split(",", 1)[1]
             try:
                 raw = base64.b64decode(b64, validate=False)
-            except Exception:
-                return self.send_json({"ok": False, "error": "zip 内容无法解码"}, 400)
-            try:
-                data, cover_cnt = extract_library_zip(raw)
-            except RuntimeError as e:
-                return self.send_json({"ok": False, "error": str(e)}, 400)
-            except Exception as e:
-                return self.send_json({"ok": False, "error": f"zip 读取失败：{type(e).__name__}"}, 400)
-        if isinstance(data, str):
-            try:
-                data = json.loads(data)
-            except Exception:
-                return self.send_json({"ok": False, "error": "备份文件不是合法 JSON"}, 400)
-        if not isinstance(data, dict) or not isinstance(data.get("works"), list):
-            return self.send_json({"ok": False, "error": "备份文件格式不正确"}, 400)
-        incoming = data["works"]
-        incoming_series = data.get("series") or []
-        if not isinstance(incoming_series, list):
-            raise ValueError("备份 series 格式不正确")
-        for item in incoming + incoming_series:
-            if not isinstance(item, dict):
-                raise ValueError("备份条目格式不正确")
-            apply_bgm(item, item)
-        lib = load_library()
-        if mode == "replace":
-            lib["works"] = incoming
-            lib["series"] = incoming_series
+            except (ValueError, TypeError) as e:
+                raise ValueError("zip 内容无法解码") from e
+            result = import_zip(io.BytesIO(raw), mode)
         else:
-            existing = {w["id"]: w for w in lib["works"]}
-            for w in incoming:
-                wid = w.get("id") or new_id("w_")
-                w["id"] = wid
-                existing[wid] = w
-            lib["works"] = list(existing.values())
-            s_existing = {s["id"]: s for s in lib.get("series", []) if s.get("id")}
-            for s in incoming_series:
-                sid = s.get("id") or new_id("s_")
-                s["id"] = sid
-                s_existing[sid] = s
-            lib["series"] = list(s_existing.values())
-        if isinstance(data.get("settings"), dict):
-            lib["settings"].update({k: v for k, v in data["settings"].items() if k != "deepseek_key"})
-        save_library(lib)
-        audio_cnt = len({name for _, name, _, _ in iter_media("audio")} - audio_before)
-        return self.send_json({"ok": True, "count": len(lib["works"]), "covers": cover_cnt, "audio": audio_cnt})
+            if isinstance(data, str):
+                try:
+                    data = json.loads(data.lstrip("\ufeff"))
+                except ValueError as e:
+                    raise ValueError("备份文件不是合法 JSON") from e
+            with _lock:
+                result = import_library(data, mode)
+        return self.send_json(result)
 
     def handle_clear_data(self, body):
         """清空个人记录（作品 / 系列 / 封面 / 项目内快照），清空前先整包备份到项目外的 娱乐档案_备份。"""
         if (body.get("confirm") or "").strip() != "清空全部":
             return self.send_json({"ok": False, "error": "确认词不正确，未执行"}, 400)
         with _lock, _media_lock:
-            result = self.clear_data()
+            result = clear_data()
         return self.send_json({"ok": True, **result})
-
-    def clear_data(self):
-        lib = load_library()
-        ensure_dirs()
-        os.makedirs(SIBLING_BACKUP_DIR, exist_ok=True)
-        stamp = datetime.now().strftime("%Y%m%d-%H%M")
-        name = f"清空前全量备份_{stamp}.zip"
-        path = os.path.join(SIBLING_BACKUP_DIR, name)
-        buf = io.BytesIO()
-        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
-            z.writestr("library.json", json.dumps(lib, ensure_ascii=False, indent=1))
-            add_audio_to_zip(z, lib, all_files=True)
-            for name in sorted({name for _, name, _, _ in iter_media("covers")}):
-                z.write(find_media("covers", name), "covers/" + name)
-        with open(path, "wb") as f:
-            f.write(buf.getvalue())
-        cleared = {"works": len(lib.get("works") or []), "series": len(lib.get("series") or []),
-                   "covers": 0, "audio": 0, "backups": 0}
-        newlib = default_library()
-        for k in ("proxy", "proxy_port", "backup_keep", "immersive_background_interval", "immersive_background_order", "work_detail_layout"):
-            if k in lib.get("settings", {}):
-                newlib["settings"][k] = lib["settings"][k]
-        write_library(newlib)
-        for kind in MEDIA_ROOTS:
-            for _, _, filename, _ in iter_media(kind):
-                os.remove(filename)
-                cleared[kind] += 1
-        for fn in os.listdir(BACKUP_DIR):
-            fp = os.path.join(BACKUP_DIR, fn)
-            if os.path.isfile(fp):
-                os.remove(fp)
-                cleared["backups"] += 1
-        return {"backup": name, "backup_path": path, "cleared": cleared}
 
     def handle_media_organize(self):
         with _lock, _media_lock:
@@ -5485,9 +6133,11 @@ class Handler(BaseHTTPRequestHandler):
                         normalized_ids.append(work_id)
                         seen.add(work_id)
                 lib["settings"]["home_hidden_work_ids"] = normalized_ids
-            for k in ("proxy", "proxy_port", "backup_keep"):
+            for k in ("proxy", "proxy_port"):
                 if k in body:
                     lib["settings"][k] = body[k]
+            if "backup_keep" in body:
+                lib["settings"]["backup_keep"] = positive_integer(body["backup_keep"], "备份保留数量必须为正整数")
             if "immersive_background_interval" in body:
                 try:
                     interval = int(body["immersive_background_interval"])
@@ -5501,8 +6151,8 @@ class Handler(BaseHTTPRequestHandler):
                 if order not in ("ordered", "random"):
                     raise ValueError("背景播放方式无效")
                 lib["settings"]["immersive_background_order"] = order
-            save_library(lib, snapshot=False)
-        _proxy_cache["at"] = 0
+            check_settings(lib["settings"])
+            save_library(lib, snapshot=False, media_keys=set())
         return self.send_json({"ok": True, "settings": lib["settings"]})
 
     def handle_restore(self, body):
@@ -5514,39 +6164,17 @@ class Handler(BaseHTTPRequestHandler):
         fp = resolve_backup(kind, name)
         if not fp:
             return self.send_json({"ok": False, "error": "备份不存在"}, 404)
+        if "revisions" in body and body["revisions"] != restore_revisions(fp):
+            return self.send_json({"ok": False, "error": "当前档案或所选备份已变化，请重新预览后再恢复"}, 409)
         try:
             lib, stats = load_backup_payload(fp)
         except Exception as e:
             log_event("backup", "restore", "invalid", f"{name}: {e}", logging.WARNING)
             return self.send_json({"ok": False, "error": f"备份不可用，未执行恢复：{e}"}, 400)
-        safety = snapshot_before_restore("恢复")
-        if not safety:
-            return self.send_json({"ok": False,
-                                   "error": "未能创建恢复前安全快照，已取消恢复（当前档案未改动）"}, 500)
-        try:
-            write_library(lib)
-        except Exception as e:
-            log_event("backup", "restore", "write-fail", f"{type(e).__name__}: {e}", logging.ERROR)
-            return self.send_json({"ok": False, "error": f"写入失败，当前档案未改动：{e}"}, 500)
-        # 回读校验：恢复后档案必须能正常解析，否则回滚
-        try:
-            with open(LIB_PATH, "r", encoding="utf-8") as f:
-                reloaded = json.load(f)
-            check_library(reloaded)
-        except Exception as e:
-            try:
-                with open(safety, "rb") as f:
-                    atomic_write_bytes(LIB_PATH, f.read())
-                log_event("backup", "restore", "rolled-back", f"{name}: {e}", logging.ERROR)
-                tail = "，已回滚到恢复前状态"
-            except Exception as e2:
-                log_event("backup", "restore", "rollback-fail",
-                          f"{e2}", logging.CRITICAL)
-                tail = f"，回滚也失败，请手动使用 {os.path.basename(safety)}"
-            return self.send_json({"ok": False, "error": f"恢复后校验失败{tail}"}, 500)
+        safety = restore_library(lib)
         log_event("backup", "restore", "ok", f"{name} works={stats['works']}")
         return self.send_json({"ok": True, "count": stats["works"], "series": stats["series"],
-                               "safety": os.path.basename(safety)})
+                               "safety": safety})
 
     def handle_backup_preview(self, body):
         """恢复前预览：校验备份、给出当前档案与备份的数量差异和风险提示。"""
@@ -5555,8 +6183,9 @@ class Handler(BaseHTTPRequestHandler):
         fp = resolve_backup(kind, name)
         if not fp:
             return self.send_json({"ok": False, "error": "备份不存在"}, 404)
+        revisions = restore_revisions(fp)
         try:
-            lib, stats = load_backup_payload(fp)
+            _, stats = load_backup_payload(fp)
         except Exception as e:
             return self.send_json({"ok": False, "valid": False,
                                    "error": f"这个备份不可用：{e}"}, 400)
@@ -5571,7 +6200,7 @@ class Handler(BaseHTTPRequestHandler):
         if stats.get("duplicates"):
             warnings.append(f"备份里有 {stats['duplicates']} 条重复 ID，会保留第一条")
         return self.send_json({"ok": True, "valid": True, "name": name, "kind": kind,
-                               "stats": stats, "current": current, "warnings": warnings})
+                               "stats": stats, "current": current, "warnings": warnings, "revisions": revisions})
 
     def handle_recover_new_start(self, body):
         """主档案损坏且没有可用备份时，经用户明确确认后另存损坏文件并新建空档案。"""
@@ -5580,54 +6209,24 @@ class Handler(BaseHTTPRequestHandler):
         health = library_health()
         if health.get("state") != "corrupt":
             return self.send_json({"ok": False, "error": "当前主档案可以正常读取，不需要新建"}, 400)
-        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-        corrupt_copy = os.path.join(DATA_DIR, f"library.corrupt-{stamp}.json")
-        try:
-            os.replace(LIB_PATH, corrupt_copy)
-        except Exception as e:
-            log_event("storage", "recover", "fail", f"{type(e).__name__}: {e}", logging.ERROR)
-            return self.send_json({"ok": False, "error": f"无法移动损坏文件，操作已取消：{e}"}, 500)
-        try:
-            write_library(default_library())
-        except Exception as e:
-            try:
-                os.replace(corrupt_copy, LIB_PATH)
-            except Exception:
-                pass
-            return self.send_json({"ok": False, "error": f"新建空档案失败，已还原：{e}"}, 500)
-        log_event("storage", "recover", "ok", f"损坏文件已保留为 {os.path.basename(corrupt_copy)}")
-        return self.send_json({"ok": True, "corruptCopy": os.path.basename(corrupt_copy)})
+        return self.send_json({"ok": True, "corruptCopy": recover_new_start()})
 
     def handle_undo(self, body):
         """撤销最近一次写操作：回退到最近一份写前快照；快照会被移入 undo-used，连续撤销可继续往前退。"""
         snaps = write_snapshots()
         if not snaps:
             return self.send_json({"ok": False, "error": "没有可撤销的操作"}, 400)
+        # 撤销也会覆盖主档案。损坏时只允许经过确认的恢复流程。
+        health = library_health()
+        if health["state"] == "corrupt":
+            raise LibraryCorrupt("主档案结构异常", health["reason"])
         newest = os.path.join(BACKUP_DIR, snaps[-1])
         try:
             lib, stats = load_backup_payload(newest)
         except Exception as e:
             log_event("undo", "load", "invalid", f"{snaps[-1]}: {e}", logging.WARNING)
             return self.send_json({"ok": False, "error": f"上一份快照不可用：{e}"}, 400)
-        safety = snapshot_before_restore("撤销")
-        if not safety:
-            return self.send_json({"ok": False, "error": "未能创建撤销前安全快照，已取消"}, 500)
-        try:
-            write_library(lib)
-            with open(LIB_PATH, "r", encoding="utf-8") as f:
-                check_library(json.load(f))
-        except Exception as e:
-            try:
-                with open(safety, "rb") as f:
-                    atomic_write_bytes(LIB_PATH, f.read())
-            except Exception:
-                pass
-            return self.send_json({"ok": False, "error": f"撤销失败，已尽量还原：{e}"}, 500)
-        try:
-            os.makedirs(UNDO_USED_DIR, exist_ok=True)
-            os.replace(newest, os.path.join(UNDO_USED_DIR, os.path.basename(newest)))
-        except Exception:
-            pass
+        restore_library(lib, undo_snapshot=newest)
         log_event("undo", "apply", "ok", f"{snaps[-1]} works={stats['works']}")
         return self.send_json({"ok": True, "works": stats["works"],
                                "remaining": len(write_snapshots())})
@@ -5727,11 +6326,11 @@ def serve_project(httpd, control):
     ensure_dirs()
     corrupt_error = ""
     try:
-        lib = load_library()
+        work_count = len(load_library()["works"])
         ensure_daily_backup()
     except LibraryCorrupt as e:
         # 损坏时不写盘、不退出：起服务让界面显示恢复入口，所有写操作都会被拒绝。
-        lib = None
+        work_count = None
         corrupt_error = f"{e.reason}：{e.detail}" if e.detail else e.reason
         log_event("startup", "load", "corrupt", corrupt_error, logging.ERROR)
     httpd.updater = update_release.Coordinator(httpd, BASE_DIR, VERSION, LIB_VERSION)
@@ -5753,12 +6352,12 @@ def serve_project(httpd, control):
     print(f"  封面目录：{COVER_DIR}")
     print(f"  备份目录：{BACKUP_DIR}")
     print(f"  访问地址：http://127.0.0.1:{port}")
-    if lib is None:
+    if work_count is None:
         print("  ｜ 主档案损坏，已停止写入保护原文件")
         print(f"  ｜ 原因：{corrupt_error}")
         print("  ｜ 请在网页里选择「从备份恢复」或确认后「新建空档案」")
     else:
-        print(f"  作品数量：{len(lib['works'])}")
+        print(f"  作品数量：{work_count}")
     print("  关闭这个窗口 = 停止服务，数据已写盘")
     log_event("startup", "serve", "ok", f"version={VERSION} port={port}")
     print("=" * 52)

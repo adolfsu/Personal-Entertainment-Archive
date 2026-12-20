@@ -53,11 +53,16 @@ test('complete immersive content includes archive fields, series links, and esca
     id:'work',title:'<作品>',originalTitle:'Original',category:'book',status:'active',year:2025,rating:8.5,
     summary:'<简介>',tags:['<标签>'],source:{label:'来源',url:'https://example.com/item'},
     infobox:[{key:'作者',value:'<作者>'}],userFields:[{key:'进度',value:'12章'}],
-    experiences:[{id:'e',date:'2026-01-01',status:'active',content:'<记录>'}],
-    ratingHistory:[{at:'2026-01-01T12:00:00',score:8.5,reason:'<原因>'}],
+    experiences:[{id:'e',date:'2026-01-01',status:'active',content:'<记录>'},
+                 {id:'f',date:'2026-01-01',status:'completed',content:'同日第二条'}],currentExperienceId:'f',
+    ratingRef:7.5,ratingMeta:{votes:29},
+    ratingHistory:[{date:'2021-02-03',score:6,reason:'导入初评'},{at:'2026-01-01T12:00:00',score:8.5,reason:'<原因>'}],
   },{category:'出版书',status:'在读',recordStatus:()=> '在读'},[{id:'s',name:'系列',role:'正传'}]);
   for(const value of ['&lt;作品&gt;','&lt;简介&gt;','&lt;标签&gt;','&lt;作者&gt;','&lt;记录&gt;','&lt;原因&gt;','系列','来源']) assert.match(html,new RegExp(value));
   assert.match(html,/data-im-series="s"/);
+  assert.match(html,/7\.5 · 29 人/);
+  assert.match(html,/当前状态.*同日第二条.*&lt;记录&gt;/s);
+  assert.match(html,/<time>2026-01-01 12:00<\/time>.*<time>2021-02-03<\/time>/s);
   assert.doesNotMatch(html,/<script/i);
 });
 
@@ -75,6 +80,51 @@ function backgroundHarness() {
     tick: ms => { const [id, timer] = [...timers].find(([,item]) => item.ms === ms) || []; assert.ok(timer, `missing ${ms}ms timer`); timers.delete(id); timer.callback(); },
   };
 }
+
+test('local slideshow decodes one image ahead, waits for the interval and cancels stale decoding', async () => {
+  const h = backgroundHarness(), urls = ['/covers/a.png', '/covers/b.png', '/covers/c.png'];
+  h.loader.load({immersiveBackgroundUrls:urls}, h.display, {immersive_background_interval:3});
+  h.images[0].onload();
+  assert.equal(h.images.length, 1);
+  h.tick(2200);
+  const next = h.images[1];
+  next.decode = () => Promise.resolve();
+  next.onload();
+  await Promise.resolve();
+  assert.equal(h.displayed.at(-1)[0], urls[0]);
+  assert.equal(h.images.length, 2);
+  h.tick(800);
+  assert.equal(h.displayed.at(-1)[0], urls[1]);
+  h.tick(2200);
+  const slow = h.images[2];
+  let finish;
+  slow.decode = () => new Promise(resolve => { finish = resolve; });
+  slow.onload();
+  h.tick(800);
+  h.loader.cancel();
+  finish();
+  await Promise.resolve();
+  assert.equal(slow.cancelled, true);
+  assert.equal(h.displayed.at(-1)[0], urls[1]);
+  assert.equal(h.timers.size, 0);
+});
+
+test('failed preload skips the broken image at the deadline and timeout keeps the visible one', async () => {
+  const h = backgroundHarness(), urls = ['/covers/a.png', '/covers/b.png', '/covers/c.png'];
+  h.loader.load({immersiveBackgroundUrls: urls}, h.display);
+  h.images[0].onload();
+  h.tick(11200);
+  h.images[1].decode = () => Promise.reject(new Error('unreadable'));
+  h.images[1].onload();
+  await Promise.resolve();
+  assert.equal(h.images.length, 2);
+  h.tick(800);
+  assert.equal(h.images[2].src, urls[2]);
+  h.tick(6000);
+  assert.equal(h.images[2].cancelled, true);
+  assert.equal(h.displayed.at(-1)[0], urls[0]);
+  assert.equal(h.timers.size, 0);
+});
 
 test('multiple backgrounds follow saved order, wrap, honor interval, and stop on cancel', () => {
   const h = backgroundHarness(), urls = ['https://example.com/a', 'https://example.com/b', 'https://example.com/c'];

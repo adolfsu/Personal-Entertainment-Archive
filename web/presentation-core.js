@@ -23,9 +23,9 @@
       return filters.group === "series" && filters.cat === "all" && filters.status === "all" &&
         filters.time === "all" && !filters.q.trim();
     },
-    exhibitionItems(works, series, filters) {
+    exhibitionItems(works, series, filters, seriesIndex) {
       if (filters.group !== "series") return works.map(work => ({ type: "work", entity: work }));
-      const byId = new Map(series.map(item => [item.id, item]));
+      const byId = seriesIndex || new Map(series.map(item => [item.id, item]));
       const seen = new Set();
       const visibleIds = new Set(works.map(work => work.id));
       const filtered = filters.cat !== "all" || filters.status !== "all" || filters.time !== "all" || !!filters.q.trim();

@@ -103,7 +103,12 @@
         state = !prefs.enabled ? "off" : paused ? "paused" : hidden && prefs.pauseHidden ? "hidden" : desiredTarget ? "idle" : "empty";
         error = ""; emit(); return;
       }
-      if (active?.src === desiredTarget.src && ["playing", "loading"].includes(state)) { emit(); return; }
+      if (active?.src === desiredTarget.src && ["playing", "loading"].includes(state)) {
+        // 同曲切换模式时保留播放位置，同时切换单曲循环和歌单顺播。
+        active.audio.loop = prefs.mode === "immersive" && prefs.loop;
+        emit();
+        return;
+      }
       const token = ++epoch; error = ""; clearWait();
       const old = active;
       active = null;
@@ -130,7 +135,12 @@
         if (!alive()) return;
         if (prefs.mode === "immersive") {
           if (!prefs.loop) { state = "ended"; emit(); }
-        } else advance(1);
+        } else {
+          // 单首歌单和相邻同源曲目也要重新播放。
+          release(slot);
+          active = null;
+          advance(1);
+        }
       };
       waiting = schedule(() => fail(new Error("timeout")), 15000);
       emit();
@@ -144,47 +154,65 @@
         }, fail);
       } catch (reason) { fail(reason); }
     }
+    function validTracks(items) {
+      return (Array.isArray(items) ? items : []).map((item, i) => {
+        const src = source(item?.src);
+        return src ? {...item, id:String(item.id || `${src}:${i}`), src} : null;
+      }).filter(Boolean);
+    }
+    function replaceQueue(tracks) {
+      const previous = currentTrack()?.id;
+      queue = tracks;
+      index = queue.findIndex(item => item.id === previous);
+      if (index < 0 && queue.length) index = 0;
+      played.clear();
+    }
+    function startPlayback(mode) {
+      prefs.mode = mode;
+      prefs.enabled = true;
+      paused = false;
+      startPending = true;
+      save();
+      if (mode === "playlist" && currentTrack()?.workId) onNavigate(currentTrack(), snapshot());
+      drive();
+    }
     return {
       snapshot, catalog:() => catalog.slice(), tracks:() => queue.slice(),
       setCatalog(items) {
-        const previous = currentTrack()?.id;
-        catalog = (Array.isArray(items) ? items : []).map((item, i) => { const src = source(item?.src); return src ? {...item,id:String(item.id || `${src}:${i}`),src} : null; }).filter(Boolean);
-        queue = catalog.slice();
-        if (previous) { const found = queue.findIndex(item => item.id === previous); index = found >= 0 ? found : queue.length ? 0 : -1; }
-        if (index < 0 && queue.length) index = 0;
+        catalog = validTracks(items);
+        replaceQueue(catalog.slice());
         if (prefs.mode === "immersive") emit(); else drive();
       },
       setQueue(items) {
-        const previousTrack = currentTrack();
-        const previous = previousTrack?.id;
-        const previousSrc = previousTrack?.src;
-        const activePosition = active?.audio.currentTime;
-        queue = (Array.isArray(items) ? items : []).map((item, i) => { const src = source(item?.src); return src ? {...item,id:String(item.id || `${src}:${i}`),src} : null; }).filter(Boolean);
-        index = previous ? queue.findIndex(item => item.id === previous) : -1;
-        if (index < 0 && queue.length) index = 0;
-        played.clear();
-        const sameSource = previousSrc && currentTrack()?.src === previousSrc && active?.src === previousSrc;
-        if (sameSource && Number.isFinite(activePosition)) positions.set(previousSrc, activePosition);
+        replaceQueue(validTracks(items));
         if (prefs.mode === "playlist" && currentTrack()?.workId && active?.src !== currentTrack().src) onNavigate(currentTrack(), snapshot());
-        if (prefs.mode === "immersive" || sameSource) emit(); else drive();
+        if (prefs.mode === "immersive") emit(); else drive();
       },
-      playTrack(id) {
-        const found = queue.findIndex(item => item.id === String(id)); if (found < 0) return false;
-        index = found; prefs.enabled = true; paused = false; startPending = true;
-        if (prefs.mode === "immersive") prefs.mode = "playlist";
-        save();
-        if (prefs.mode === "playlist") onNavigate(currentTrack(), snapshot());
-        drive();
+      playAll(items) {
+        const tracks = validTracks(items);
+        if (!tracks.length) return false;
+        replaceQueue(tracks);
+        startPlayback(prefs.mode === "immersive" ? "global" : prefs.mode);
         return true;
       },
-      setMode(value) {
+      playTrack(id, items) {
+        const tracks = items ? validTracks(items) : queue;
+        const found = tracks.findIndex(item => item.id === String(id));
+        if (found < 0) return false;
+        if (items) replaceQueue(tracks);
+        index = found;
+        startPlayback(prefs.mode === "immersive" ? "playlist" : prefs.mode);
+        return true;
+      },
+      setMode(value, items) {
         if (!MODES.includes(value)) return;
-        if (prefs.mode === value) { emit(); return; }
-        prefs.mode = value; prefs.enabled = true; paused = false; startPending = true;
-        if (value !== "immersive" && index < 0 && queue.length) index = 0;
-        save();
-        if (value === "playlist" && currentTrack()?.workId) onNavigate(currentTrack(), snapshot());
-        drive();
+        if (prefs.mode === value) {
+          if (items && value !== "immersive") this.setQueue(items);
+          else emit();
+          return;
+        }
+        if (items && value !== "immersive") replaceQueue(validTracks(items));
+        startPlayback(value);
       },
       setTarget(next) {
         const valid = next && source(next.src) ? {...next, src:source(next.src)} : null;

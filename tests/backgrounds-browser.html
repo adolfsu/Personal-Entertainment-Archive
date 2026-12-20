@@ -9,9 +9,10 @@ const waitFor=async(predicate,message,timeout=10000)=>{const end=Date.now()+time
 document.querySelector('#run').onclick=async()=>{
   const button=document.querySelector('#run');button.disabled=true;result.textContent='验收中…';
   try{
-    await waitFor(()=>frame.contentDocument?.querySelector('.exhibit-work'),'页面未启动');
+    await waitFor(()=>frame.contentDocument?.querySelector('#sidebarArchiveSummary')?.textContent.trim(),'页面未启动');
     const w=frame.contentWindow,d=frame.contentDocument,run=code=>w.eval(code);
-    run('openSettings()');
+    d.querySelector('#navArchive').click();
+    d.querySelector('#menuBtn').click();
     check(d.querySelector('#setBackgroundInterval').value==='5','未读取已保存的切换间隔');
     check(d.querySelector('#setBackgroundOrder').value==='ordered','未读取已保存的播放顺序');
     run('closeSettings();openEdit(findWork("fixture-0"))');
@@ -22,7 +23,7 @@ document.querySelector('#run').onclick=async()=>{
       frame.style.width=width+'px';await pause(80);
       for(const surface of ['overlay','fullscreen']){
         d.querySelector(`[data-im-action="${surface}"]`).click();await pause(50);
-        const a=d.querySelector('.im-return').getBoundingClientRect(),b=d.querySelector('.im-catalog-toggle').getBoundingClientRect();
+        const a=d.querySelector('.im-return').getBoundingClientRect(),b=d.querySelector('.im-queue-btn').getBoundingClientRect();
         check(a.right<=b.left+1||b.right<=a.left+1||a.bottom<=b.top+1||b.bottom<=a.top+1,`${width}/${surface} 工具栏按钮重叠`);
         const box=d.querySelector('.im-toolbar').getBoundingClientRect();
         for(const node of d.querySelectorAll('.im-toolbar button')){const r=node.getBoundingClientRect();check(r.left>=box.left&&r.right<=box.right+1,`${width}/${surface} 工具栏越界`)}
@@ -36,9 +37,10 @@ document.querySelector('#run').onclick=async()=>{
     const opacity=Number(w.getComputedStyle(d.querySelector('.im-scene img.is-visible')).opacity);
     check(opacity>0&&opacity<1,'图片没有淡入过渡');
     await pause(1500);check(d.querySelectorAll('.im-scene img').length===1,'过渡结束未清理旧图');
-    const panelButton=d.querySelector('[data-im-action="catalog"]');panelButton.click();
-    check(!d.querySelector('.im-catalog').hidden,'目录打不开');
-    d.querySelector('[data-im-action="catalog-close"]').click();
+    const panelButton=d.querySelector('.im-queue-btn');panelButton.click();
+    check(d.querySelector('.im-filmstrip').getBoundingClientRect().height>0,'浏览队列打不开');
+    panelButton.click();
+    check(!d.querySelector('.im-filmstrip').getBoundingClientRect().height,'浏览队列未收起');
     run('immersiveView.close()');
     await waitFor(()=>d.querySelector('#immersiveRoot').hidden,'沉浸关闭失败');
     run('openImmersive("fixture-1","fullscreen")');
@@ -46,7 +48,7 @@ document.querySelector('#run').onclick=async()=>{
     check(w.getComputedStyle(d.querySelector('.im-art')).display!=='none','无背景作品丢失封面卡片');
     run('immersiveView.close()');await waitFor(()=>d.querySelector('#immersiveRoot').hidden,'返回陈列失败');
     run('openImmersive("fixture-0","fullscreen")');
-    result.textContent='PASS：8 组工具栏布局、旧数据读取、多图定时播放、双图淡入淡出、过渡清理、无背景回退、目录入口';
+    result.textContent='PASS：8 组工具栏布局、旧数据读取、多图定时播放、双图淡入淡出、过渡清理、无背景回退、浏览队列';
   }catch(error){result.textContent='FAIL：'+error.message}
   finally{button.disabled=false}
 };

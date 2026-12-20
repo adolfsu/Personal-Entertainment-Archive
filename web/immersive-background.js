@@ -34,14 +34,31 @@
         let finished = false;
         const timeoutId = schedule(fail, timeout);
         function detach() { unschedule(timeoutId); img.onload = null; img.onerror = null; }
-        function fail() { if (finished || !alive()) return; finished = true; detach(); onerror(); }
+        function abort() {
+          if (finished) return;
+          finished = true;
+          detach();
+          img.removeAttribute("src");
+        }
+        function fail() {
+          if (finished || !alive()) return;
+          abort();
+          onerror();
+        }
+        function ready() {
+          if (finished || !alive()) return;
+          finished = true;
+          detach();
+          onload(img, kind);
+        }
         img.onload = () => {
           if (finished || !alive()) return;
           if (!img.naturalWidth || !img.naturalHeight) { fail(); return; }
-          finished = true; detach(); onload(img, kind);
+          if (img.decode) img.decode().then(ready, fail);
+          else ready();
         };
         img.onerror = fail; img.referrerPolicy = "no-referrer"; img.decoding = "async"; img.src = url;
-        return () => { if (finished) return; finished = true; detach(); img.removeAttribute("src"); };
+        return abort;
       }
       function selectNext() {
         const candidates = urls.map((url, index) => index).filter(index => index !== position && !failedUrls.has(urls[index]));
@@ -53,22 +70,42 @@
         }
         return -1;
       }
-      function rotate() {
-        if (!alive() || urls.length < 2) return;
+      function show(img, index) {
+        position = index;
+        display(img, "dedicated");
+        if (alive() && urls.length > 1) queueNext(interval);
+      }
+      function queueNext(delay) {
         const index = selectNext();
         if (index < 0) return;
-        pendingCancel = makeImage(urls[index], "dedicated", (img) => {
-          position = index; display(img, "dedicated");
-          if (selectNext() >= 0) timer = schedule(rotate, interval);
-        }, () => { failedUrls.add(urls[index]); rotate(); });
+        // 只提前准备下一张本地图。到点和解码完成两个条件都满足后才切换。
+        const lead = delay && urls[index].startsWith("/covers/") ? 800 : 0;
+        function prepare() {
+          if (!alive()) return;
+          let due = !lead, onDue = null;
+          if (lead) timer = schedule(() => {
+            due = true;
+            if (alive()) onDue?.();
+          }, lead);
+          function whenDue(action) {
+            if (due) action();
+            else onDue = action;
+          }
+          pendingCancel = makeImage(urls[index], "dedicated", img => {
+            whenDue(() => show(img, index));
+          }, () => {
+            failedUrls.add(urls[index]);
+            whenDue(() => queueNext(0));
+          });
+        }
+        if (delay) timer = schedule(prepare, delay - lead);
+        else prepare();
       }
       function initial(index) {
         if (!alive()) return;
         if (index < urls.length) {
-          pendingCancel = makeImage(urls[index], "dedicated", (img) => {
-            position = index; display(img, "dedicated");
-            if (urls.length > 1 && selectNext() >= 0) timer = schedule(rotate, interval);
-          }, () => { failedUrls.add(urls[index]); initial(index + 1); });
+          pendingCancel = makeImage(urls[index], "dedicated", img => show(img, index),
+            () => { failedUrls.add(urls[index]); initial(index + 1); });
           return;
         }
         fallback(0);

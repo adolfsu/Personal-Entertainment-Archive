@@ -5,6 +5,83 @@ import test_core as core
 
 
 class TestPhase1Data(core.ServerCase):
+    def test_series_batch_scans_once_and_keeps_first_link_per_work(self):
+        class CountedWorks(list):
+            scans = 0
+
+            def __iter__(self):
+                self.scans += 1
+                return super().__iter__()
+
+        works = CountedWorks([
+            {'id': 'a', 'rating': 0, 'year': '2000', 'category': 'book',
+             'experiences': [{'date': '2025-01-01', 'status': 'completed'}],
+             'seriesLinks': [{'id': 's', 'role': 'sequel', 'required': False},
+                             {'id': 's', 'role': 'main'}, {'id': 'other'}]},
+            {'id': 'b', 'rating': 9, 'category': 'movie', 'seriesLinks': [{'id': 's'}]},
+            {'id': 'legacy'},
+        ])
+        series = [{'id': 's', 'memberOrder': ['b']}, {'id': 'empty'}, {'id': 'other'}]
+        first, empty, other = core.server.series_views({'works': works}, series)
+        self.assertEqual(works.scans, 1)
+        self.assertEqual([m['id'] for m in first['members']], ['b', 'a'])
+        self.assertEqual(first['members'][1]['role'], 'sequel')
+        self.assertFalse(first['members'][1]['required'])
+        self.assertEqual((first['progress'], first['avgRating'], first['ratedCount']), ('1/2', 4.5, 2))
+        self.assertEqual((empty['members'], empty['progress'], empty['avgRating']), ([], '0/0', None))
+        self.assertEqual((other['progress'], other['avgRating']), ('1/1', 0))
+        self.assertEqual(other['members'][0]['role'], 'main')
+
+    def test_edit_experience_preserves_time_images_and_current_record(self):
+        wid, _ = self.create_members()
+        lib = core.server.load_library()
+        work = lib['works'][0]
+        first = {'id':'old', 'date':'2026-01-02', 'createdAt':'2026-01-02T13:00:00',
+                 'status':'active', 'content':'typo', 'imageUrls':['/covers/example.jpg']}
+        latest = dict(first, id='current', content='finished', status='completed')
+        work['experiences'] = [first, latest]
+        core.server.write_library(lib)
+        path = f'/api/works/{wid}/experience/'
+        _, snapshot = core.http_json('GET', '/api/bootstrap')
+        status, edited = core.http_json('PATCH', path+'old', {
+            'content':'fixed', 'status':'paused', 'createdAt':'2030', 'date':'2030', 'imageUrls':[], 'id':'bad'})
+        self.assertEqual(status, 200, edited)
+        self.assertEqual(edited['baseRevision'], snapshot['revision'])
+        self.assertEqual(edited['work']['experiences'], [dict(first, content='fixed', status='paused'), latest])
+        self.assertEqual(edited['work']['currentExperienceId'], 'current')
+        self.assertEqual(edited['work']['updatedAt'], work['updatedAt'])
+        status, changed = core.http_json('PATCH', path+'current', {'status':'active'})
+        self.assertEqual(status, 200, changed)
+        self.assertEqual(changed['baseRevision'], edited['revision'])
+        self.assertEqual(changed['work']['status'], 'active')
+        self.assertEqual([s['activeCount'] for s in changed['relatedSeries']], [1, 1])
+        self.assertEqual(core.http_json('PATCH', path+'current', {'status':'bad'})[0], 400)
+        self.assertEqual(core.http_json('PATCH', path+'missing', {'content':'bad'})[0], 404)
+        self.assertEqual(core.http_json('POST', '/api/undo', {})[0], 200)
+        self.assertEqual(core.server.load_library()['works'][0]['experiences'], edited['work']['experiences'])
+
+    def test_edit_old_records_and_tmdb_first_experience(self):
+        wid, sid = self.create_members()
+        lib = core.server.load_library()
+        old = {'date':'2020-05-03', 'content':'old', 'status':'active'}
+        lib['works'][0]['experiences'] = [old, old]
+        lib['series'][0]['experiences'] = [old]
+        core.server.write_library(lib)
+        _, snapshot = core.http_json('GET', '/api/bootstrap')
+        for collection, owner, status in [('works', wid, 'paused'), ('series', sid, '')]:
+            record = snapshot[collection][0]['experiences'][-1]
+            path = f"/api/{collection}/{owner}/experience/{record['id']}"
+            code, changed = core.http_json('PATCH', path, {'status':status, 'content':'new'})
+            self.assertEqual(code, 200, changed)
+            saved = core.server.load_library()[collection][0]['experiences']
+            self.assertEqual(saved[-1], dict(record, status=status, content='new'))
+            if collection == 'works':
+                self.assertEqual(saved[0]['content'], 'old')
+        raw = {'title':'film', 'source':{'name':'tmdb', 'url':'https://www.themoviedb.org/movie/456'}}
+        _, data = core.http_json('POST', '/api/tmdb/import', {'json':raw, 'firstExperience':old})
+        first = data['work']['experiences'][0]
+        self.assertTrue(first['id'] and first['createdAt'])
+
     def create_members(self):
         _, s1 = core.http_json('POST', '/api/series', {'name': '系列一'})
         _, s2 = core.http_json('POST', '/api/series', {'name': '系列二'})
@@ -14,6 +91,33 @@ class TestPhase1Data(core.ServerCase):
             status, data = core.http_json('POST', '/api/series/'+series['series']['id']+'/members', {'workIds': [wid]})
             self.assertEqual(status, 200, data)
         return wid, s1['series']['id']
+
+    def test_rating_rename_and_undo_match_the_authoritative_snapshot(self):
+        wid, sid = self.create_members()
+        _, before = core.http_json('GET', '/api/bootstrap')
+        path = f'/api/works/{wid}/rating'
+        status, rated = core.http_json('POST', path, {'score': 8.5})
+        self.assertEqual(status, 200, rated)
+        _, snapshot = core.http_json('GET', '/api/bootstrap')
+        self.assertEqual(rated['baseRevision'], before['revision'])
+        self.assertEqual(rated['revision'], snapshot['revision'])
+        self.assertEqual(rated['work'], snapshot['works'][0])
+        self.assertEqual(rated['relatedSeries'], snapshot['series'])
+        self.assertEqual([s['avgRating'] for s in rated['relatedSeries']], [8.5, 8.5])
+        history = core.server.write_snapshots()
+        self.assertFalse(core.http_json('POST', path, {'score': 8.5})[1]['ok'])
+        self.assertEqual(core.server.write_snapshots(), history)
+        status, renamed = core.http_json('PATCH', f'/api/series/{sid}', {'name': '系列改名'})
+        self.assertEqual(status, 200, renamed)
+        self.assertEqual(renamed['baseRevision'], rated['revision'])
+        _, latest = core.http_json('GET', '/api/bootstrap')
+        self.assertEqual(renamed['revision'], latest['revision'])
+        self.assertEqual(renamed['series'], next(s for s in latest['series'] if s['id'] == sid))
+        self.assertEqual(renamed['series']['name'], '系列改名')
+        self.assertEqual(core.http_json('POST', '/api/undo')[1]['remaining'], len(history))
+        _, restored = core.http_json('GET', '/api/bootstrap')
+        self.assertEqual(restored['works'], snapshot['works'])
+        self.assertEqual(restored['series'], snapshot['series'])
 
     def test_bootstrap_aggregates_both_series_after_member_changes(self):
         wid, _ = self.create_members()

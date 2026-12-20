@@ -1,4 +1,4 @@
-/* Shared presentation layer for the exhibit, detail drawer, and edit form. */
+/* Shared presentation layer for the exhibit and edit form. */
 @layer pages{
 
 /* Keep the poster wall calm while giving each cover a little depth. */
@@ -51,40 +51,6 @@
 .exhibit-series-launch:active{transform:scale(.98)}
 .exhibit-series-launch:focus-visible{outline:var(--lenso-focus-width) solid var(--lenso-focus-ring);outline-offset:2px}
 
-/* Details read as one continuous document, with clear section stops. */
-#drawerBody > .section{
-  margin:0;
-  padding:22px 8px;
-  border:0;
-  border-bottom:1px solid color-mix(in srgb,var(--lenso-separator) 78%,transparent);
-  border-radius:0;
-  background:transparent;
-  box-shadow:none;
-}
-#drawerBody > .section:first-child{padding-top:4px}
-#drawerBody > .section:last-child{border-bottom:0}
-#drawerBody .section-head{gap:12px;margin-bottom:16px}
-#drawerBody .section-head h3{font-size:15px}
-#drawerBody .section-head .line{
-  display:block;
-  flex:1;
-  min-width:12px;
-  height:1px;
-  background:color-mix(in srgb,var(--lenso-separator) 80%,transparent);
-}
-#drawerBody .section-head .hint{max-width:48%;font-size:11px}
-#drawerBody .rating-big{font-size:48px}
-#drawerBody .rating-big.none{font-size:18px}
-#drawerBody .rating-top{gap:18px;margin-bottom:16px}
-#drawerBody .timeline{padding-left:24px}
-#drawerBody .tl-item{padding-bottom:20px}
-#drawerBody .drawer-actions{
-  display:flex;
-  gap:9px;
-  flex-wrap:wrap;
-  padding:20px 0 4px;
-}
-
 /* Edit form hierarchy and its always-visible save controls. */
 #addBody > .cover-preview{
   align-items:center;
@@ -124,12 +90,6 @@
   .exhibit-label{padding:10px;gap:6px}
   .exhibit-series-info{gap:7px;padding-top:8px}
   .exhibit-series-launch{min-height:28px;padding:0 8px;font-size:10.5px}
-  #drawerBody > .section{padding:18px 3px}
-  #drawerBody > .section:first-child{padding-top:2px}
-  #drawerBody .section-head{gap:8px;margin-bottom:13px}
-  #drawerBody .section-head .hint{max-width:52%;font-size:10px}
-  #drawerBody .section-head .line{min-width:6px}
-  #drawerBody .rating-big{font-size:42px}
   #addBody > .cover-preview{padding:11px}
   #addBody .form-grid{gap:14px}
   #addBody .form-section-title{flex-wrap:wrap;gap:3px 9px}
@@ -143,9 +103,6 @@
   .exhibit-series-visual{flex-basis:32%;margin-right:0}
   .exhibit-series-info{gap:6px}
   .exhibit-kind{right:9px;top:8px}
-  #drawerBody > .section{padding:16px 1px}
-  #drawerBody .section-head .hint{max-width:46%;font-size:9.5px}
-  #drawerBody .rating-top{gap:12px}
   #addBody > .cover-preview{align-items:flex-start}
   #addBody .form-section-title small{flex-basis:100%}
   #addModal .modal-foot .btn{min-width:0}

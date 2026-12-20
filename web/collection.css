@@ -152,6 +152,7 @@ html[data-ui-scale]:not([data-ui-scale="100"]) .toast{max-width:min(520px,calc(1
 .collection-timeline-entry::after{width:7px;height:7px;border-radius:50%;background:var(--collection-gold)}
 .collection-timeline-entry:last-child::before,.collection-timeline-entry:has(+.collection-month)::before{display:none}
 .collection-timeline-entry time{padding-top:3px;color:var(--lenso-label-secondary);font-size:11px;font-variant-numeric:tabular-nums}
+.collection-timeline-entry [data-edit-record]{display:block;margin-top:4px;font-size:12px}
 .collection-journey-record{align-items:start;gap:14px}
 .collection-journey-record>span:last-child{min-width:0}
 .collection-journey-record b{display:block;margin:3px 0 4px;font-size:14px}
