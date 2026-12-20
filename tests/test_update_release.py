@@ -34,6 +34,32 @@ class TestUpdateRelease(unittest.TestCase):
             (self.base / name).mkdir()
             (self.base / name / "keep").write_bytes(name.encode())
 
+    def test_T14_preflight_actual_muse_program_and_preserve_data(self):
+        # 仅生成临时验证包，在一次性假安装目录演练替换，不启动程序。
+        root = Path(updater.__file__).resolve().parent
+        out = updater.build_package(root, self.base / 'dist', 2)
+        release = updater.validate_release(updater.read_json(out / updater.METADATA))
+        self.assertEqual(release['archiveSchema'], 2)
+        with zipfile.ZipFile(out / updater.PACKAGE) as archive:
+            names = archive.namelist()
+            self.assertIn('archive_core/assistant_exchange.py', names)
+            self.assertTrue(all(n == updater.METADATA or updater.allowed_file(n) for n in names))
+            self.assertFalse(any(n.startswith(('data/', 'logs/', 'backups/', 'tests/', '.muse-test/')) or
+                                 n.endswith(('.pyc', '.tmp', '.zip', '.json')) and n != updater.METADATA for n in names))
+        self.assertNotIn('data', updater.MANAGED)
+        sentinel = self.base / 'data/library.json'
+        sentinel.write_bytes(b'unchanged')
+        work = updater.state_dir(self.base) / ('b' * 32)
+        work.mkdir(parents=True)
+        updater.unpack_package(out / updater.PACKAGE, work / 'new', release)
+        updater.write_json(work / 'job.json', dict(old='1.9.0', new=release['version'], port=0))
+        (work / 'stopped').touch()
+        with patch.object(updater, 'start_program') as start:
+            updater.apply_update(work)
+            start.assert_called_once()
+        self.assertTrue((self.base / 'archive_core/assistant_exchange.py').is_file())
+        self.assertEqual(sentinel.read_bytes(), b'unchanged')
+
     def test_release_package_contains_only_program_files(self):
         probe = self.base / "web" / (".pea-check-" + "a" * 32 + ".tmp")
         probe.write_text('{"proof":"test"}', encoding="ascii")

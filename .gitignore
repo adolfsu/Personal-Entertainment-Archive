@@ -26,3 +26,6 @@ Thumbs.db
 .pea-updates/
 .pea-control/
 dist/
+
+# Local isolated Muse demo (never ship or commit)
+/.muse-test/
