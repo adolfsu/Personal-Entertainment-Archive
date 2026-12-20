@@ -391,3 +391,60 @@ class SeasonIdentityTests(unittest.TestCase):
         self.assertEqual(p.active_identity(work, "tmdb"), ("tv", "82765"))
         self.assertTrue(p.preview(work, {"title": "新标题"}, "rev")["ok"])
         self.assertEqual(json.dumps(work), before)
+
+
+def doctor_y(path):
+    """离线合成公开字段，故意保留两个错误季名。"""
+    years = [2016, 2017, 2018, 2019, 2020, 2021, 2024]
+    if path == 'tv/82765':
+        return dict(id=82765, name='Doctor Y', first_air_date='2016-01-01', overview='外科医生的故事（模拟）',
+                    seasons=[{'season_number': i} for i in reversed(range(8))])
+    n = int(path.rsplit('/', 1)[-1])
+    return dict(season_number=n, name={3: 'Season 2', 4: 'Special 2'}.get(n, 'Season'),
+                air_date=f'{years[n-1]}-01-01', episodes=[{'episode_number': i+1} for i in range(0 if not n else 6 if n < 4 else 1)])
+
+
+def season_fixture(get=doctor_y):
+    client = api.Client.__new__(api.Client)
+    client._generation = 0
+    client._request = lambda generation, path, params, parse, deadline, ttl: (parse(get(path)), False)
+    return client.draft({'source': 'tmdb', 'kind': 'tv', 'id': '82765'}).expansion
+
+
+class SeasonDraftTests(unittest.TestCase):
+    def test_T04_doctor_y(self):
+        batch = season_fixture()
+        works = batch['works']
+        self.assertEqual(batch['series']['source']['type'], 'tv')
+        self.assertEqual(batch['series']['memberOrder'], [w['id'] for w in works])
+        self.assertTrue(all(w['seriesLinks'][0]['id'] == batch['series']['id'] for w in works))
+        self.assertEqual([w['title'] for w in works], [f'Doctor Y 第{i}季' for i in range(1,8)])
+        self.assertEqual([w['infobox'][2]['value'] for w in works], list('6661111'))
+        self.assertEqual(works[-1]['year'], '2024')
+        self.assertEqual(works[-1]['source']['id'], '82765:7')
+
+    def test_T05_specials_and_partial_failure(self):
+        def get(path):
+            if path.endswith('/2'):
+                raise api.TMDBError('timeout')
+            if path.endswith('/0'):
+                return {'episodes': [None, {}, {'episode_number': 1}]}
+            return doctor_y(path)
+        batch = season_fixture(get)
+        self.assertEqual(batch['failedSeasons'], [2])
+        self.assertEqual(len(batch['works']), 7)
+        self.assertEqual(batch['works'][0]['title'], 'Doctor Y 特别篇')
+        self.assertEqual(batch['works'][-1]['year'], '2024')
+
+    def test_T06_existing_season_preview(self):
+        from test_core import server
+        batch = season_fixture()
+        existing = server.normalize_work(dict(batch['works'][-1], seriesLinks=[]))
+        lib = {'works': [existing], 'series': []}
+        preview = server.tmdb_seasons(lib, batch)
+        self.assertEqual(preview['rows'][-1]['match']['id'], existing['id'])
+        self.assertEqual(len(lib['works']), 1)
+        server.tmdb_seasons(lib, batch, apply=True)
+        self.assertFalse(server.tmdb_seasons(lib, season_fixture(), apply=True)['changed'])
+        self.assertEqual((len(lib['series']), len(lib['works'])), (1, 7))
+        self.assertEqual(lib['series'][0]['memberOrder'][-1], existing['id'])

@@ -2489,6 +2489,55 @@ def _tmdb_preview_response(lib, draft, target_id=None):
     }
 
 
+def tmdb_seasons(lib, expansion, *, apply=False):
+    """按强身份复用成员。已有作品只补关联，不覆盖个人字段或资料。"""
+    group = expansion["series"]
+    groups = [s for s in lib["series"] if _tmdb_work_identity(s) == _tmdb_work_identity(group)]
+    if len(groups) > 1 or (not groups and any(s.get("name") == group["name"] for s in lib["series"])):
+        raise provenance.Conflict("系列重名或绑定不唯一，请先人工核对")
+    series = groups[0] if groups else None
+    rows, order = [], []
+    changed = False
+    for draft in expansion["works"]:
+        preview = _tmdb_preview_response(lib, draft)
+        match = preview["match"]
+        reason = "匹配已有季，保留原资料" if match else "新增"
+        conflict = not match and preview["titleMatches"]
+        rows.append({"title": draft["title"], "year": draft["year"], "identity": draft["source"]["id"],
+                     "episodes": next((i["value"] for i in draft["infobox"] if i["key"] == "集数"), "—"),
+                     "match": match, "reason": "同名待核对，跳过" if conflict else reason})
+        if not apply or conflict:
+            continue
+        if not series:
+            series = normalize_series({**group, "memberOrder": []})
+            lib["series"].append(series)
+            changed = True
+        link = dict(draft["seriesLinks"][0], id=series["id"])
+        if match:
+            work = next(w for w in lib["works"] if w["id"] == match["id"])
+            if not any(l["id"] == series["id"] for l in work["seriesLinks"]):
+                work["seriesLinks"].append(link)
+                changed = True
+        else:
+            work = normalize_work(dict(draft, seriesLinks=[link]))
+            provenance.ensure_unique(lib, work)
+            lib["works"].append(work)
+            changed = True
+        order.append(work["id"])
+    if apply and series and order:
+        previous = series.get("memberOrder", [])
+        order.extend(w for w in previous if w not in order)
+        # 部分季请求失败时仍按既有季号放回，不将失败季移到末尾。
+        numbers = {w["id"]: int(key[1].split(":")[1]) for w in lib["works"]
+                   if (key := _tmdb_work_identity(w)) and key[0] == "season"
+                   and key[1].startswith(group["source"]["id"] + ":")}
+        order.sort(key=lambda wid: numbers.get(wid, 1000000))
+        if previous != order:
+            series["memberOrder"] = order
+            changed = True
+    return {"rows": rows, "failedSeasons": expansion["failedSeasons"], "changed": changed}
+
+
 def _tmdb_update_work(work, draft, *, overwrite):
     existing = dict(work)
     if overwrite and _tmdb_work_identity(existing) != _tmdb_work_identity(draft):
@@ -3406,7 +3455,10 @@ class Handler(ArchiveRequestHandler):
             if source == "weread" and category in ("book", "novel"):
                 draft["category"] = category
             if source == "tmdb":
+                expansion = getattr(draft, "expansion", None)
                 draft = validate_tmdb_payload(draft)
+                if expansion:
+                    draft["expansion"] = expansion
                 draft["source"]["via"] = "api"
                 draft = {**draft, "apiPreviewId": remember_tmdb(draft, generation)}
         except Exception as e:
@@ -3428,6 +3480,9 @@ class Handler(ArchiveRequestHandler):
             with _lock:
                 lib = load_library()
                 preview = _tmdb_preview_response(lib, draft, str(target_id) if target_id else None)
+                if via == "api" and raw.get("expansion") and not target_id:
+                    preview["seasons"] = tmdb_seasons(lib, raw["expansion"])
+                    preview["baseRevision"] = library_revision()
             preview["ok"] = True
             return self.send_json(preview)
         except ValueError as e:
@@ -3442,6 +3497,17 @@ class Handler(ArchiveRequestHandler):
             return self.send_json({"ok": False, "error": "targetId 不合法"}, 400)
         try:
             raw, via = tmdb_request(body)
+            if body.get("seasonBatch") is True:
+                if via != "api" or not raw.get("expansion") or target_id:
+                    raise ValueError("请重新获取分季候选")
+                with _lock:
+                    if library_revision() != body.get("baseRevision"):
+                        raise provenance.Conflict("档案已更新，请重新预览")
+                    lib = load_library()
+                    result = tmdb_seasons(lib, raw["expansion"], apply=True)
+                    if result["changed"]:
+                        result.update(save_library(lib))
+                return self.send_json({"ok": True, **result})
             action, work = import_tmdb_work(
                 raw, via=via,
                 target_id=str(target_id) if target_id else None,

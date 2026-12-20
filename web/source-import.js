@@ -181,6 +181,14 @@
     const p = a.tmdbPreview;
     if (!p || !p.draft) return "";
     const d = p.draft;
+    if (p.seasons) {
+      const { rows, failedSeasons } = p.seasons;
+      return `<div class="tmdb-preview-card"><h4>${esc(d.title)} · 分季预览</h4>
+        ${rows.map(r => `<p>${esc(r.title)} · ${esc(r.year)} · ${esc(r.episodes)} 集 · ${esc(r.reason)}</p>`).join("")}
+        ${failedSeasons.length ? `<p class="tmdb-warning">获取失败，跳过季号：${failedSeasons.join("、")}</p>` : ""}
+        <button type="button" class="btn btn-primary" id="seasonBatch" ${rows.length ? "" : "disabled"}>确认导入系列与各季</button>
+        <button type="button" class="btn btn-ghost" id="singleShow">改用整剧条目</button></div>`;
+    }
     const kind = tmdbKindLabel(d);
     const cover = d.previewUrl || d.coverUrl || "";
     const episodes = tmdbInfoValue(d, ["集数"]);
@@ -395,6 +403,24 @@
 
 
   function bindTmdbPreview(a) {
+    if (a.tmdbPreview?.seasons) {
+      const preview = a.tmdbPreview;
+      el("#singleShow").onclick = () => {
+        delete preview.seasons;
+        el("#tmdbPreview").innerHTML = tmdbPreviewHTML(a);
+        bindTmdbPreview(a);
+      };
+      el("#seasonBatch").onclick = async () => {
+        const r = await submitAdd(a, () => api("/api/tmdb/import", {method: "POST", body: {
+          apiPreviewId: a.tmdbApiPreviewId, seasonBatch: true, baseRevision: preview.baseRevision
+        }}));
+        if (!r || !isCurrentAdd(a)) return;
+        if (!r.ok) return toast(r.error || "分季导入失败", true);
+        finishAdd(a);
+        toast(r.changed ? "系列和分季已保存" : "没有需要新增的季");
+      };
+      return;
+    }
     const openMatch = el("#tmdbOpenMatch");
     const match = a.tmdbPreview?.match;
     const stillSelected = () => match && isCurrentAdd(a) && !a.busy && !a.confirming && !modalIsOpen("#confirmModal") &&

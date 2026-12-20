@@ -8,6 +8,7 @@ import socket
 import ssl
 import threading
 import time
+import uuid
 from collections import OrderedDict, deque
 from concurrent.futures import Future, TimeoutError as FutureTimeout
 from datetime import date
@@ -231,11 +232,71 @@ def _draft(item, kind, tid):
         score = None
     genres = item.get("genres")
     tags = [_text(g.get("name"), 40) for g in genres if isinstance(g, dict)] if isinstance(genres, list) else []
-    return Draft(category="movie", title=row["title"], originalTitle=row["subtitle"], year=row["year"],
+    draft = Draft(category="movie", title=row["title"], originalTitle=row["subtitle"], year=row["year"],
                  summary=_text(item.get("overview"), 20000), tags=list(dict.fromkeys(filter(None, tags)))[:40],
                  aliases=[], creators=[], infobox=info, coverUrl=cover, previewUrl=row["cover"],
                  coverReferer=url, coverProxy=True, ratingRef=score, ratingMeta=meta,
                  source={"name": "tmdb", "label": "TMDB", "type": kind, "id": tid, "url": url, "via": "api"})
+
+    draft.seasons = {}
+    if kind == "tv" and isinstance(item.get("seasons"), list):
+        for row in item["seasons"]:
+            number = row.get("season_number") if isinstance(row, dict) else None
+            if type(number) is int and 0 <= number <= 999999:
+                draft.seasons[number] = {k: row.get(k) for k in ("air_date", "episode_count", "overview", "poster_path")}
+    return draft
+
+
+def _season(show, n, data):
+    if data.get("season_number", n) != n:
+        raise TMDBError("parse_changed")
+    row = show.seasons.get(n, {})
+    episodes = data.get("episodes")
+    valid = [e for e in episodes if isinstance(e, dict) and e.get("season_number", n) == n
+             and (_id(e.get("episode_number")) or _id(e.get("id")))] if isinstance(episodes, list) else []
+    if not n and not valid:
+        return None
+    count = len(valid) or data.get("episode_count") or row.get("episode_count")
+    if type(count) is not int or not 0 < count < 1000000:
+        count = next((i["value"] for i in show["infobox"] if i["key"] == "集数"), None)
+    identity = f'{show["source"]["id"]}:{n}'
+    label = f"第{n}季" if n else "特别篇"
+    url = show["source"]["url"].split("?")[0] + f"/season/{n}"
+    poster = _poster(data.get("poster_path"), "original") or _poster(row.get("poster_path"), "original") or show["coverUrl"]
+    day = ""
+    for raw in (data.get("air_date"), row.get("air_date")):
+        try:
+            day = date.fromisoformat(raw).isoformat()
+            break
+        except (ValueError, TypeError):
+            continue
+    info = [{"key": "条目类型", "value": label}, {"key": "TMDB ID", "value": identity}]
+    if count:
+        info.append({"key": "集数", "value": str(count)})
+    if day:
+        info.append({"key": "首播日期", "value": day})
+    return Draft(show, title=show["title"] + " " + label, year=day[:4] or show["year"], infobox=info,
+                 summary=_text(data.get("overview"), 20000) or _text(row.get("overview"), 20000) or show["summary"],
+                 coverUrl=poster, previewUrl=_proxy(poster), coverReferer=url,
+                 source=dict(show["source"], type="season", id=identity, url=url))
+
+
+def expand(show, fetch):
+    """仅生成候选，临时关联在确认时映射为库内 ID。"""
+    sid = "s_" + uuid.uuid4().hex[:10]
+    series = dict(show, id=sid, name=show["title"], kind="single", memberOrder=[])
+    works, failures = [], []
+    for number in sorted(show.seasons):
+        try:
+            draft = fetch(number)
+        except TMDBError:
+            failures.append(number)
+            continue
+        if draft:
+            draft = dict(draft, id="w_" + uuid.uuid4().hex[:10], seriesLinks=[{"id": sid, "role": "main", "required": bool(number)}])
+            series["memberOrder"].append(draft["id"])
+            works.append(draft)
+    return {"series": series, "works": works, "failedSeasons": failures}
 
 
 class Client:
@@ -422,15 +483,35 @@ class Client:
     def draft(self, ref, category="movie"):
         if not isinstance(ref, dict) or category != "movie" or ref.get("source") != "tmdb":
             raise TMDBError("skipped")
-        kind, tid = ref.get("kind"), _id(ref.get("id"))
+        generation = self._generation
+        number = None
+        if ref.get("kind") == "season":
+            season_path(ref.get("id"))
+            tid, raw = ref["id"].split(":")
+            kind, number = "tv", int(raw)
+        else:
+            kind, tid = ref.get("kind"), _id(ref.get("id"))
         if kind not in ("movie", "tv") or not tid:
             raise TMDBError("skipped")
         try:
-            result, hit = self._request(self._generation, f"{kind}/{tid}", {"language": "zh-CN"},
+            result, hit = self._request(generation, f"{kind}/{tid}", {"language": "zh-CN"},
                                         lambda data: _draft(data, kind, tid), time.monotonic() + _MANUAL_BUDGET, 86400)
         except TMDBError as error:
             note("failed", _health_code(error.code), error.retry_after, channel=kind)
             raise
+        def fetch(n):
+            nonlocal hit
+            season, cached = self._request(generation, season_path(f"{tid}:{n}"), {"language": "zh-CN"},
+                                           lambda data: _season(result, n, data), time.monotonic() + _MANUAL_BUDGET, 86400)
+            hit = hit and cached
+            return season
+
+        if number is not None:
+            result = fetch(number)
+            if not result:
+                raise TMDBError("parse_changed")
+        elif result.seasons:
+            result.expansion = expand(result, fetch)
         result.cached = hit
         note("skipped" if hit else "ok", channel=kind)
         return result
