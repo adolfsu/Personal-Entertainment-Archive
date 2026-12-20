@@ -214,6 +214,11 @@ def import_records(lib, groups):
         normalize_work=normalize_work, now_iso=now_iso, save_library=save_library)
 
 
+def plan_assistant(lib, bundle):
+    return assistant_exchange.plan(lib, bundle, normalize_work=normalize_work, related_series=related_series,
+                                   merge_record_group=merge_record_group, record_rating=record_rating, now_iso=now_iso)
+
+
 def normalize_series_links(links, valid_ids=None):
     return catalog.normalize_series_links(links, valid_ids, check_series_links=check_series_links)
 

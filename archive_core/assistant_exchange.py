@@ -92,3 +92,126 @@ def validate_mirror(snapshot):
             _require(row['id'] and row['id'] not in seen)
             seen.add(row['id'])
     return snapshot
+
+
+_CREATE = {'category', 'title', 'originalTitle', 'year', 'summary', 'tags', 'aliases', 'creators', 'seriesLinks', 'refs'}
+
+
+def validate_bundle(bundle):
+    _require(isinstance(bundle, dict) and set(bundle) == {'protocolVersion', 'type', 'baseRevision', 'operations'}
+             and type(bundle['protocolVersion']) is int and bundle['protocolVersion'] == 1
+             and bundle['type'] == 'operation_bundle' and isinstance(bundle['baseRevision'], str)
+             and bundle['baseRevision'].strip() and isinstance(bundle['operations'], list)
+             and 0 < len(bundle['operations']) <= 500, '需要 v1 操作包、来源版本和 1–500 项操作')
+    _require(len(json.dumps(bundle, ensure_ascii=False, allow_nan=False).encode('utf8')) <= 2_000_000, '操作包过大')
+
+
+def _new_work(lib, raw, normalize_work):
+    _require(isinstance(raw, dict) and set(raw) <= _CREATE, '仅支持基本资料、系列关联与来源身份')
+    _require(isinstance(raw.get('category'), str) and raw['category'] in catalog.CATEGORIES, '分类无效')
+    _require(isinstance(raw.get('title'), str) and raw['title'].strip(), '缺少标题')
+    payload = dict(raw)
+    for key in ('originalTitle', 'summary', 'year'):
+        _require(isinstance(raw.get(key, ''), str) or (key == 'year' and type(raw[key]) is int), '作品文本格式不正确')
+    for key in ('aliases', 'tags', 'creators'):
+        payload[key] = provenance._clean_group(key, raw.get(key, []))
+    links = raw.get('seriesLinks', [])
+    _require(isinstance(links, list), '系列关联格式错误')
+    for link in links:
+        _require(isinstance(link, dict) and set(link) <= {'id', 'role', 'required'}
+                 and isinstance(link.get('role', 'main'), str) and link.get('role', 'main') in catalog.SERIES_ROLES
+                 and type(link.get('required', True)) is bool, '系列关联格式错误')
+        _require(any(s['id'] == link.get('id') for s in lib['series']), '关联系列不存在')
+    refs = payload.pop('refs', [])
+    _require(isinstance(refs, list) and all(isinstance(r, dict) and set(r) == {'provider', 'kind', 'id'} for r in refs),
+             '来源身份格式错误')
+    if refs:
+        provenance.validate({'v': 1, 'fields': {}, 'refs': {f'r{i}': r for i, r in enumerate(refs, 1)}})
+        first = refs[0]
+        payload['source'] = dict(name=first['provider'], type=first['kind'], id=first['id'], via='import',
+                                 label=catalog.SOURCE_LABELS[first['provider']])
+    work = normalize_work(payload)
+    for ref in refs[1:]:
+        provenance._bind(work['provenance'], ref['provider'], (ref['kind'], ref['id']))
+    return work
+
+
+def _operation(lib, op, row, *, normalize_work, related_series, merge_record_group, record_rating, now_iso):
+    _require(isinstance(op, dict), '操作不是对象')
+    action = op.get('op')
+    _require(action in ('create_work', 'append_experience', 'set_rating'), '不支持此操作（禁止删除或覆盖）')
+    row['op'] = action
+    if action == 'create_work':
+        _require(set(op) == {'op', 'work'}, '请在 work 中提供作品字段')
+        work = _new_work(lib, op['work'], normalize_work)
+        row.update(title=work['title'], category=work['category'], year=work['year'],
+                   refs=op['work'].get('refs', []), seriesLinks=work['seriesLinks'])
+        keys = provenance._identities(work)
+        matches = [w for w in lib['works'] if keys and keys & provenance._identities(w)]
+        if matches:
+            if len(matches) != 1 or matches[0].get('category') != work['category'] or not keys <= provenance._identities(matches[0]):
+                return 'conflict', '来源身份不一致或指向多个作品，请人工核对'
+            row['targetWorkId'] = matches[0]['id']
+            return 'matched', f"来源已绑定《{matches[0]['title']}》，不覆盖"
+        names = {s.strip().casefold() for s in [work['title'], *work['aliases'], work['originalTitle']] if s.strip()}
+        for other in lib['works']:
+            if other.get('category') != work['category']:
+                continue
+            titles = [other['title'], other.get('originalTitle'), *other.get('aliases', [])]
+            if any(isinstance(s, str) and s.strip().casefold() in names for s in titles):
+                row['targetWorkId'] = other['id']
+                return 'conflict', f"疑似重复《{other['title']}》，请人工核对；不自动合并或新建"
+        provenance.ensure_unique(lib, work)
+        lib['works'].append(work)
+        related_series(lib, {}, work)
+        row['targetWorkId'] = work['id']
+        return 'created', '新建作品'
+
+    wid = op.get('targetWorkId')
+    _require(isinstance(wid, str) and wid, '缺少目标作品 ID')
+    row['targetWorkId'] = wid
+    targets = [w for w in lib['works'] if w['id'] == wid]
+    _require(targets, '目标作品不存在，不创建替代作品')
+    if len(targets) > 1:
+        return 'conflict', '目标作品 ID 不唯一，请人工核对'
+    work = targets[0]
+    row['title'] = work['title']
+    if action == 'set_rating':
+        _require(set(op) == {'op', 'targetWorkId', 'score'} and type(op['score']) in (int, float), '评分字段无效')
+        score = catalog.rating_score(op['score'], strict=True)
+        row.update(previous=work['rating'], score=score)
+        if not record_rating(work, score, 'Muse 导入'):
+            return 'duplicate', '评分相同，未追加历史'
+        reason = '更新评分'
+    else:
+        _require(set(op) == {'op', 'targetWorkId', 'date', 'content', 'status'}
+                 and isinstance(op['date'], str) and op['date'].strip() and isinstance(op['content'], str)
+                 and op['status'] in catalog.STATUS_ORDER, '经历日期、状态或内容无效')
+        entry = dict(date=catalog.record_date(op['date'], work['title']), status=op['status'], content=op['content'].strip())
+        row.update(entry)
+        group = dict(originalTitle='', year='', summary='', tags=[], rating=None, userFields={}, experiences=[entry])
+        _, added = merge_record_group(work, group)
+        if not added:
+            return 'duplicate', '已有相同日期、状态和内容的经历'
+        reason = '追加经历'
+    work['updatedAt'] = now_iso()
+    return 'updated', reason
+
+
+def plan(lib, bundle, **catalog_functions):
+    """只修改本次请求的私有档案副本。每项在目录变更前完成校验，调用方负责一次性提交。"""
+    validate_bundle(bundle)
+    rows = []
+    counts = dict(created=0, updated=0, skipped=0, failed=0)
+    for i, op in enumerate(bundle['operations'], 1):
+        row = dict(index=i, op='unknown')
+        try:
+            state, reason = _operation(lib, op, row, **catalog_functions)
+        except provenance.Conflict as error:
+            state, reason = 'conflict', str(error)
+        except ValueError as error:
+            state, reason = 'failed', str(error)
+        row.update(state=state, reason=reason)
+        rows.append(row)
+        counts[state if state in counts else 'skipped'] += 1
+    return dict(items=rows, changed=bool(counts['created'] or counts['updated']), **counts)

@@ -31,6 +31,34 @@ class TestCatalog(core.ServerCase):
         self.assertEqual(status, 200, result)
         return result
 
+    def bundle(self):
+        entry = dict(op='append_experience', targetWorkId='a', date='2026-01-02', status='completed', content='重温')
+        return dict(protocolVersion=1, type='operation_bundle', baseRevision=server.library_revision(), operations=[
+            dict(op='create_work', work=dict(category='movie', title='新作', seriesLinks=[{'id': 's'}],
+                 refs=[dict(provider='tmdb', kind='season', id='82765:7')])), entry,
+            dict(op='set_rating', targetWorkId='a', score=9), entry, dict(entry, targetWorkId='missing')])
+
+    def test_T10_operations_preview_without_writes(self):
+        bundle = self.bundle()
+        lib = server.load_library()
+        with patch.object(server, 'save_cover', side_effect=AssertionError('禁止下载')):
+            result = server.plan_assistant(lib, bundle)
+        self.assertEqual([i['state'] for i in result['items']], ['created','updated','updated','duplicate','failed'])
+        self.assertEqual(server.library_revision(), bundle['baseRevision'])
+        self.assertEqual(lib['series'][0]['memberOrder'][-1], lib['works'][-1]['id'])
+        self.assertEqual(provenance.active_identity(lib['works'][-1], 'tmdb'), ('season', '82765:7'))
+        self.assertEqual(len(server.load_library()['works']), 2)
+
+    def test_muse_conflicts_invalid_fields_and_unsupported_actions(self):
+        bundle = self.bundle()
+        bundle['operations'] = [dict(op='create_work', work=dict(category='book', title='测试作品')),
+                                dict(op='delete', targetWorkId='a'),
+                                dict(op='create_work', work=dict(category='book', title='B', coverUrl='file:///')),
+                                dict(op='set_rating', targetWorkId='a', score=True)]
+        result = server.plan_assistant(server.load_library(), bundle)
+        self.assertEqual((result['changed'], result['failed'], result['skipped']), (False, 3, 1))
+        self.assertEqual(result['items'][0]['state'], 'conflict')
+
     def test_T08_mirror_is_readonly_and_whitelisted(self):
         lib = server.load_library()
         lib['works'][0].update(bgm={'url': 'private.mp3'}, cover='private.jpg',
