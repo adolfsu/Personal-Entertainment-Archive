@@ -3461,9 +3461,8 @@ class Handler(ArchiveRequestHandler):
                 draft["category"] = category
             if source == "tmdb":
                 expansion = getattr(draft, "expansion", None)
-                draft = validate_tmdb_payload(draft)
-                if expansion:
-                    draft["expansion"] = expansion
+                draft = tmdb_api.Draft(validate_tmdb_payload(draft))
+                draft.expansion = expansion  # 仅服务端持有分季候选，避免整剧粘贴长度上限
                 draft["source"]["via"] = "api"
                 draft = {**draft, "apiPreviewId": remember_tmdb(draft, generation)}
         except Exception as e:
@@ -3485,9 +3484,11 @@ class Handler(ArchiveRequestHandler):
             with _lock:
                 lib = load_library()
                 preview = _tmdb_preview_response(lib, draft, str(target_id) if target_id else None)
-                if via == "api" and raw.get("expansion") and not target_id:
-                    preview["seasons"] = tmdb_seasons(lib, raw["expansion"])
+                if via == "api" and getattr(raw, "expansion", None) and not target_id:
+                    preview["seasons"] = tmdb_seasons(lib, raw.expansion)
                     preview["baseRevision"] = library_revision()
+                    preview["seasonPreviewId"] = provenance.remember_preview(
+                        ("tmdb_seasons", draft["apiPreviewId"]), preview["baseRevision"], True)
             preview["ok"] = True
             return self.send_json(preview)
         except ValueError as e:
@@ -3503,14 +3504,20 @@ class Handler(ArchiveRequestHandler):
         try:
             raw, via = tmdb_request(body)
             if body.get("seasonBatch") is True:
-                if via != "api" or not raw.get("expansion") or target_id:
+                if via != "api" or not getattr(raw, "expansion", None) or target_id:
                     raise ValueError("请重新获取分季候选")
                 with _lock:
-                    if library_revision() != body.get("baseRevision"):
-                        raise provenance.Conflict("档案已更新，请重新预览")
+                    revision = library_revision()
+                    provenance.checked_preview(("tmdb_seasons", body.get("apiPreviewId")),
+                        dict(body, previewId=body.get("seasonPreviewId")), revision, consume=True)
                     lib = load_library()
-                    result = tmdb_seasons(lib, raw["expansion"], apply=True)
+                # 与单条导入一致，封面下载不占档案锁；返回后重新检查候选和指纹。
+                result = tmdb_seasons(lib, raw.expansion, apply=True)
+                with _lock:
+                    if library_revision() != revision or tmdb_request(body)[0] is not raw:
+                        raise provenance.Conflict("档案或来源已更新，请重新预览")
                     if result["changed"]:
+                        check_library(lib)
                         result.update(save_library(lib))
                 return self.send_json({"ok": True, **result})
             action, work = import_tmdb_work(

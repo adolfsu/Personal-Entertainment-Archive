@@ -104,6 +104,25 @@ class TestCatalog(core.ServerCase):
             self.assertEqual(core.http_json('POST', '/api/' + path, body)[0], 400)
         self.assertEqual(snapshot['revision'], server.library_revision())
 
+    def test_doctor_y_search_resolve_preview_apply_repeat(self):
+        from test_tmdb_api import DoctorYClient
+        client = DoctorYClient(core.TMP)
+        with patch.object(server, '_tmdb_client', client):
+            query = dict(category='movie', source='tmdb', keyword='Doctor Y')
+            ref = self.request('POST', 'search', query)['items'][0]['ref']
+            draft = self.request('POST', 'resolve', dict(query, ref=ref))['draft']
+            body = dict(apiPreviewId=draft['apiPreviewId'], seasonBatch=True)
+            for index in range(2):
+                p = self.request('POST', 'tmdb/preview', body)
+                self.assertEqual(len(p['seasons']['rows']), 7)
+                self.assertEqual(sum(bool(r['match']) for r in p['seasons']['rows']), index * 7)
+                body.update(baseRevision=p['baseRevision'], seasonPreviewId=p['seasonPreviewId'])
+                with patch.object(server, 'save_cover', side_effect=AssertionError('fixture 不下载')):
+                    result = self.request('POST', 'tmdb/import', body)
+                self.assertEqual(result['changed'], index == 0)
+                self.assertEqual(len(server.load_library()['works']), 9)
+                self.assertEqual(core.http_json('POST', '/api/tmdb/import', body)[0], 409)
+
     def test_T08_mirror_is_readonly_and_whitelisted(self):
         lib = server.load_library()
         lib['works'][0].update(bgm={'url': 'private.mp3'}, cover='private.jpg',

@@ -1,5 +1,7 @@
 """只用模拟 HTTPS、独立本机配置及合成凭据。无需导入归档服务。"""
 import json
+import os
+import sys
 import tempfile
 import threading
 import unittest
@@ -7,6 +9,9 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import MagicMock, Mock, patch
 from urllib.parse import parse_qs, urlsplit
+
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from archive_core import tmdb_api as api
 from archive_core.source_health import SourceHealth
@@ -448,3 +453,91 @@ class SeasonDraftTests(unittest.TestCase):
         self.assertFalse(server.tmdb_seasons(lib, season_fixture(), apply=True)['changed'])
         self.assertEqual((len(lib['series']), len(lib['works'])), (1, 7))
         self.assertEqual(lib['series'][0]['memberOrder'][-1], existing['id'])
+
+
+class DoctorYClient(api.Client):
+    """仅供测试进程使用。复用搜索、详情与季解析器，不连接外部来源。"""
+    def status(self):
+        return dict(super().status(), enabled=True, available=True, globalSearch=True, reason='Doctor Y 离线演示')
+
+    def _request(self, generation, path, params, parse, deadline, ttl):
+        if path.startswith('search/'):
+            query = params['query'].lower().replace(' ', '')
+            matches = path == 'search/tv' and query in ('doctory', '82765')
+            data = {'results': [doctor_y('tv/82765')] if matches else []}
+        elif path == 'tv/82765' or path.startswith('tv/82765/season/'):
+            data = doctor_y(path)
+        else:
+            raise api.TMDBError('skipped')
+        return parse(data), False
+
+    def configure(self, body):
+        raise ValueError('离线模式')
+
+
+def seed_demo(server, samples):
+    lib = server.default_library()
+    lib['settings']['proxy'] = 'direct'
+    server.tmdb_seasons(lib, season_fixture(), apply=True)
+    seventh = lib['works'][-1]
+    seventh['experiences'] = [server.make_experience('2024-12-05', 'active', '初看'),
+                              server.make_experience('2024-12-06', 'completed', '第一次看完')]
+    for category, title in [('book', '岛上的书店'), ('game', '雾港邮局'), ('anime', '星际列车')]:
+        lib['works'].append(server.normalize_work(dict(category=category, title=title, tags=['演示'])))
+    server.write_library(lib)
+    mirror = server.assistant_exchange.mirror_snapshot(lib, server.library_revision())
+    entry = dict(op='append_experience', targetWorkId=seventh['id'], date='2026-12-20',
+                 status='completed', content='重温：这次注意到了结尾的细节。')
+    bundle = dict(protocolVersion=1, type='operation_bundle', baseRevision=mirror['revision'], operations=[
+        dict(op='create_work', work=dict(category='book', title='夜航手记', year='2026', tags=['Muse 样例'],
+             refs=[dict(provider='douban', kind='book', id='987654321')])),
+        entry, dict(op='set_rating', targetWorkId=seventh['id'], score=9),
+        dict(entry, date='2024-12-06', content='第一次看完'), dict(entry, targetWorkId='w_missing')])
+    # 用另一个临时文件实际写入结果样例，绝不提前消费初始档案。
+    with tempfile.TemporaryDirectory(dir=samples) as tmp:
+        path = str(Path(tmp) / 'library.json')
+        trial = server.load_library()
+        result = server.plan_assistant(trial, bundle)
+        server.check_library(trial)
+        server.storage.write_library(trial, path=path, atomic_write_bytes=server.atomic_write_bytes,
+                                     ensure_dirs=lambda: None, organize_saved_media=lambda *_: None)
+        result.update(ok=True, protocolVersion=1, type='operation_result', baseRevision=mirror['revision'],
+                      sourceRevision=mirror['revision'], revision=server.storage.file_revision(path))
+    for obj in (mirror, bundle, result):
+        target = samples / (obj['type'] + '.json')
+        server.atomic_write_bytes(str(target), json.dumps(obj, ensure_ascii=False, indent=2).encode('utf8'))
+
+
+def run_demo(mode):
+    root = Path(__file__).resolve().parents[1]
+    isolated = root / '.muse-test'
+    app = isolated / ('rehearsal' if mode in ('--rehearse', '--prepare-rehearsal') else 'app')
+    samples = app / 'samples'
+    if 'server' in sys.modules or any(p.resolve() != p for p in (isolated, app, samples, app / 'data',
+            app / 'data/library.json', app / 'logs', app / 'backups', isolated / 'config')):
+        raise RuntimeError('拒绝共享服务实例或链接目录')
+    os.environ.pop('PEA_TMDB_READ_TOKEN', None)
+    os.environ.update(GRDAG_BASE_DIR=str(app), GRDAG_PORT='8778', GRDAG_SKIP_PROXY_DETECT='1',
+                      PEA_PROVIDER_CONFIG_DIR=str(isolated / 'config'))
+    if mode == '--rehearse':
+        os.environ['GRDAG_NO_BROWSER'] = '1'
+    samples.mkdir(parents=True, exist_ok=True)
+    (app / 'VERSION').write_bytes((root / 'VERSION').read_bytes())
+    import server
+    if Path(server.LIB_PATH) != app / 'data/library.json' or server.PORT != 8778:
+        raise RuntimeError('测试目录或端口未隔离')
+    server.Handler.web_dir = str(root / 'web')
+    server._tmdb_client = DoctorYClient(app, env={'PEA_PROVIDER_CONFIG_DIR': str(isolated / 'config')})
+    server.SOURCE_LABELS['tmdb'] = 'TMDB · 离线样例'
+    server.search_functions = lambda: {'tmdb': server._tmdb_client.search}
+    if not Path(server.LIB_PATH).exists():
+        seed_demo(server, samples)
+    print('Muse · 独立测试版，仅 Doctor Y 离线搜索；样例：', samples, flush=True)
+    if not mode.startswith('--prepare'):
+        return server.main()
+
+
+if __name__ == '__main__':
+    if sys.argv[1:] in (['--demo'], ['--prepare'], ['--rehearse'], ['--prepare-rehearsal']):
+        raise SystemExit(run_demo(sys.argv[1]))
+    unittest.main()

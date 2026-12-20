@@ -412,7 +412,8 @@
       };
       el("#seasonBatch").onclick = async () => {
         const r = await submitAdd(a, () => api("/api/tmdb/import", {method: "POST", body: {
-          apiPreviewId: a.tmdbApiPreviewId, seasonBatch: true, baseRevision: preview.baseRevision
+          apiPreviewId: a.tmdbApiPreviewId, seasonBatch: true, baseRevision: preview.baseRevision,
+          seasonPreviewId: preview.seasonPreviewId
         }}));
         if (!r || !isCurrentAdd(a)) return;
         if (!r.ok) return toast(r.error || "分季导入失败", true);
