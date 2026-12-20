@@ -1,6 +1,6 @@
 /* 同一档案的写入与刷新共用队列。S 和页面绘制入口由 app.js 提供。 */
 (() => {
-  const UNDOABLE_PATH = /^\/api\/(works|series|import|import-records|tmdb\/import)(\/|$)/;
+  const UNDOABLE_PATH = /^\/api\/(works|series|import|import-records|tmdb\/import|assistant\/apply)(\/|$)/;
   const dataQueue = ArchiveV2.core.createQueue();
 
   // 完整快照替换数组，局部响应只替换原位置或追加。两种路径共用同一个 ID 索引。

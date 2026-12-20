@@ -16,7 +16,10 @@
     <p class="tip">仅导出基本资料与经历摘要，不含图片、音乐和设置。镜像不能用来恢复档案。</p>
     <div class="media-cleanup-actions">
       <a class="btn" href="/api/assistant/mirror">导出轻量镜像 JSON</a>
+      <label class="btn settings-upload">预览操作包<input type="file" id="museFile" accept=".json,application/json"></label>
+      <button class="btn" id="museResult" hidden>下载结果 JSON</button>
     </div>
+    <div class="tip" id="museStatus" role="status" hidden></div>
     <div class="settings-caption"><h4>导入旧记录</h4></div>
     <div class="tip">支持 CSV 和 JSON。标题与分类相同的行合并为一部作品。经历按日期、内容和状态去重，日期可留空。完整表头见 CSV 模板。</div>
     <div class="media-cleanup-actions">
@@ -224,7 +227,81 @@
       }
     }
 
+    let museBusy = false, lastResult = null;
+    function renderResult() {
+      const button = el("#museResult"), status = el("#museStatus");
+      if (!button || !status) return;
+      button.hidden = status.hidden = !lastResult;
+      if (!lastResult) return;
+      const { created, updated, skipped, failed } = lastResult;
+      status.textContent = `上次确认：新增 ${created} · 更新 ${updated} · 跳过 ${skipped} · 失败 ${failed}`;
+      button.onclick = () => {
+        const link = document.createElement("a");
+        link.href = URL.createObjectURL(new Blob([JSON.stringify(lastResult, null, 2)], {type:"application/json"}));
+        link.download = `operation_result_${Date.now()}.json`;
+        link.click();
+        setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+      };
+    }
+
+    function museSummary(p) {
+      const groups = {created:"新增", updated:"更新", duplicate:"重复", matched:"匹配", conflict:"冲突", failed:"失败"};
+      const lines = [p.sourceRevision !== p.baseRevision ? "已按当前版本重新预览。" : "版本一致。",
+        "仅保存新增和更新；冲突请另行人工核对。"];
+      for (const [state, label] of Object.entries(groups)) {
+        const items = p.items.filter(i => i.state === state);
+        lines.push(`\n${label}（${items.length}）`);
+        for (const i of items) {
+          const detail = i.score != null ? ` ${i.previous ?? "未评"} → ${i.score}` :
+            i.date ? ` ${i.date} · ${i.status} · ${i.content}` :
+            i.category ? ` ${i.category} ${i.year} ${i.refs.map(r => [r.provider,r.kind,r.id].join("/")).join("、")} ${i.seriesLinks.map(l => l.id).join("、")}` : "";
+          lines.push(`#${i.index} ${i.title || i.targetWorkId || i.op}${detail}：${i.reason}`);
+        }
+      }
+      return lines.join("\n");
+    }
+
+    async function importMuse(event) {
+      const input = event.target, file = input.files[0];
+      input.value = "";
+      if (!file || museBusy) return;
+      if (file.size > 2000000) return toast("操作包不能超过 2 MB", true);
+      museBusy = input.disabled = true;
+      const current = () => input === el("#settingsModal.show #museFile") && !input.closest('[data-settings-panel]')?.hidden;
+      try {
+        const bundle = JSON.parse((await file.text()).replace(/^\uFEFF/, ""));
+        const post = (action, body) => api(`/api/assistant/${action}`, {method:"POST", body});
+        let p = await post("preview", {bundle});
+        if (!current()) return;
+        if (!p.ok && p.currentRevision) {
+          if (!await confirmDialog({title:"需要重新预览", message:p.error, confirmText:"按当前版本重新预览"}) || !current()) return;
+          p = await post("preview", {bundle, repreviewRevision:p.currentRevision});
+        }
+        if (!p.ok) return toast(p.error || "无法预览操作包", true);
+        const body = {previewId:p.previewId, baseRevision:p.baseRevision};
+        if (!current() || !await confirmDialog({title:"Muse · 导入预览", message:museSummary(p),
+            confirmText:p.changed ? "确认导入" : "确认并生成报告"}) || !current()) {
+          await post("cancel", body);
+          return;
+        }
+        const result = await post("apply", body);
+        if (!result.ok) return toast(result.error || "请重新预览", true);
+        lastResult = result;
+        renderResult();
+        toast("结果已生成，可下载 JSON");
+      } catch (error) {
+        toast(error instanceof SyntaxError ? "操作包不是有效 JSON" : "操作未完成，请刷新核对档案", true);
+      } finally {
+        museBusy = false;
+        const active = el("#museFile");
+        if (active) active.disabled = false;
+      }
+    }
+
     function bindSettings() {
+      renderResult();
+      el("#museFile").disabled = museBusy;
+      el("#museFile").onchange = importMuse;
       previewRequest++;
       const nav = el(".settings-nav");
       nav.addEventListener("click", () => previewRequest++);

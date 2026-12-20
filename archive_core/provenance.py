@@ -491,24 +491,35 @@ def preview(work, draft, revision):
     """只在内存保留必要候选，预览不下载图片、不写档案。"""
     candidate = _candidate(work, draft)
     fields, warnings = _differences(work, candidate)
+    token = remember_preview(work["id"], revision, candidate)
+    return {"ok": True, "previewId": token, "baseRevision": revision, "fields": fields, "warnings": warnings}
+
+
+def remember_preview(owner, revision, candidate):
     token = secrets.token_urlsafe(18)
     with _PREVIEW_LOCK:
         now = time.monotonic()
         while _PREVIEWS and (len(_PREVIEWS) >= 64 or next(iter(_PREVIEWS.values()))[0] <= now):
             _PREVIEWS.popitem(last=False)
-        _PREVIEWS[token] = (now + 600, work["id"], revision, deepcopy(candidate))
-    return {"ok": True, "previewId": token, "baseRevision": revision, "fields": fields, "warnings": warnings}
+        _PREVIEWS[token] = (now + 600, owner, revision, deepcopy(candidate))
+    return token
+
+
+def checked_preview(owner, body, revision, *, consume=False):
+    token = body.get("previewId")
+    with _PREVIEW_LOCK:
+        saved = _PREVIEWS.get(token) if isinstance(token, str) else None
+        if (not saved or saved[0] <= time.monotonic() or saved[1] != owner or
+                not revision or saved[2] != revision or body.get("baseRevision") != revision):
+            raise Conflict("预览已过期或档案已更新，请重新预览")
+        if consume:
+            del _PREVIEWS[token]
+        return saved[3]
 
 
 def apply_preview(work, body, revision, save_cover):
     """提交时重新计算允许切换的差异；调用者在锁外执行，提交前在锁内再次核对版本。"""
-    token = body.get("previewId")
-    with _PREVIEW_LOCK:
-        saved = _PREVIEWS.get(token) if isinstance(token, str) else None
-    if (not saved or saved[0] <= time.monotonic() or saved[1] != work.get("id") or
-            not revision or saved[2] != revision or body.get("baseRevision") != revision):
-        raise Conflict("预览已过期或档案已更新，请重新预览")
-    draft = saved[3]
+    draft = checked_preview(work.get("id"), body, revision)
     fields, warnings = _differences(work, draft)
     keys = {row["key"] for row in fields}
     selected = body.get("fields")

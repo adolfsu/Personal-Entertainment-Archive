@@ -59,6 +59,51 @@ class TestCatalog(core.ServerCase):
         self.assertEqual((result['changed'], result['failed'], result['skipped']), (False, 3, 1))
         self.assertEqual(result['items'][0]['state'], 'conflict')
 
+    def test_T11_stale_preview_and_cancel_cannot_apply(self):
+        original = self.main.read_bytes()
+        bundle = self.bundle()
+        p = self.request('POST', 'assistant/preview', {'bundle': bundle})
+        self.assertEqual(self.main.read_bytes(), original)
+        self.request('POST', 'assistant/cancel', p)
+        self.assertEqual(core.http_json('POST', '/api/assistant/apply', p)[0], 409)
+        self.assertEqual(self.main.read_bytes(), original)
+        p = self.request('POST', 'assistant/preview', {'bundle': bundle})
+        server.write_library(server.load_library())
+        self.assertEqual(core.http_json('POST', '/api/assistant/apply', p)[0], 409)
+        self.assertEqual(core.http_json('POST', '/api/assistant/preview', {'bundle': bundle})[0], 409)
+        self.assertEqual(len(server.load_library()['works']), 2)
+
+    def test_T12_repeat_after_explicit_repreview_is_noop(self):
+        bundle = self.bundle()
+        p = self.request('POST', 'assistant/preview', {'bundle': bundle})
+        result = self.request('POST', 'assistant/apply', p)
+        p = self.request('POST', 'assistant/preview', {'bundle': bundle, 'repreviewRevision': result['revision']})
+        second = self.request('POST', 'assistant/apply', p)
+        self.assertEqual(second['revision'], result['revision'])
+        self.assertEqual([i['state'] for i in second['items']], ['matched','duplicate','duplicate','duplicate','failed'])
+        lib = server.load_library()
+        self.assertEqual(len(lib['works']), 3)
+        self.assertEqual(len(lib['works'][0]['experiences']), 1)
+        self.assertEqual(len(lib['works'][0]['ratingHistory']), 1)
+
+    def test_T13_partial_success_report_and_undo(self):
+        p = self.request('POST', 'assistant/preview', {'bundle': self.bundle()})
+        self.assertEqual(p['baseRevision'], server.library_revision())
+        p['items'] = []  # 不能由前端替换预览计划
+        result = self.request('POST', 'assistant/apply', p)
+        self.assertEqual([result[k] for k in ('created','updated','skipped','failed')], [1,2,1,1])
+        self.assertEqual(result['revision'], server.library_revision())
+        self.assertIn('不存在', result['items'][-1]['reason'])
+        self.assertTrue(all(i['reason'] for i in result['items']))
+        self.request('POST', 'undo', {})
+        self.assertEqual(len(server.load_library()['works']), 2)
+
+    def test_muse_files_not_accepted_as_backup_or_old_records(self):
+        snapshot = self.request('GET', 'assistant/mirror')
+        for path, body in [('import', dict(data=snapshot, mode='replace')), ('import-records', dict(text=json.dumps(snapshot)))]:
+            self.assertEqual(core.http_json('POST', '/api/' + path, body)[0], 400)
+        self.assertEqual(snapshot['revision'], server.library_revision())
+
     def test_T08_mirror_is_readonly_and_whitelisted(self):
         lib = server.load_library()
         lib['works'][0].update(bgm={'url': 'private.mp3'}, cover='private.jpg',

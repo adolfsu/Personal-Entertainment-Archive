@@ -3834,6 +3834,39 @@ class Handler(ArchiveRequestHandler):
         return self._send(200, data, "text/csv; charset=utf-8",
                           {"Content-Disposition": 'attachment; filename="import_template.csv"'})
 
+    def handle_assistant(self, action, body):
+        if not isinstance(body, dict):
+            raise ValueError("需要 JSON 对象")
+        owner = ("operation_bundle", LIB_PATH)
+        with _lock:
+            revision = library_revision()
+            if action == "preview":
+                bundle = body.get("bundle")
+                assistant_exchange.validate_bundle(bundle)
+                if bundle["baseRevision"] != revision and body.get("repreviewRevision") != revision:
+                    return self.send_json({"ok": False, "error": "操作包来源版本与本地不同，请按当前档案重新预览",
+                                           "currentRevision": revision}, 409)
+            else:
+                bundle = provenance.checked_preview(owner, body, revision, consume=True)
+                if action == "cancel":
+                    return self.send_json({"ok": True, "changed": False})
+            lib = fill_library_defaults(read_library_file(LIB_PATH))
+            result = plan_assistant(lib, bundle)
+            check_library(lib)
+            if revision != library_revision():
+                raise provenance.Conflict("档案已更新，请重新预览")
+            result.update(ok=True, baseRevision=revision, sourceRevision=bundle["baseRevision"], protocolVersion=1)
+            if action == "preview":
+                for row in result["items"]:
+                    if row["state"] == "created":
+                        row.pop("targetWorkId", None)  # 正式 ID 在保存时分配
+                result.update(type="operation_preview", previewId=provenance.remember_preview(owner, revision, bundle))
+            else:
+                if result["changed"]:
+                    save_library(lib, media_keys=set())
+                result.update(type="operation_result", revision=library_revision())
+        return self.send_json(result)
+
     def handle_mirror(self):
         try:
             with _lock:

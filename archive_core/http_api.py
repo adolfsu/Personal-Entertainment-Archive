@@ -293,6 +293,8 @@ class ArchiveRequestHandler(BaseHTTPRequestHandler):
                 return self.handle_web_import(body)
             if p == "/api/works":
                 return self.handle_create(body)
+            if p in ("/api/assistant/preview", "/api/assistant/apply", "/api/assistant/cancel"):
+                return self.handle_assistant(p.rsplit("/", 1)[1], body)
             if p == "/api/import-records":
                 return self.handle_import_records(body)
             if p == "/api/import":

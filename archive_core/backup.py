@@ -280,6 +280,8 @@ def validate_backup(data, *, merge=False, allow_duplicate_works=False, check_bac
         check_settings, library_version, new_id, positive_integer):
     if not isinstance(data, dict) or not isinstance(data.get("works"), list):
         raise ValueError("备份文件缺少 works 列表")
+    if data.get("type") in ("mirror_snapshot", "operation_bundle", "operation_result"):
+        raise ValueError("助手交换文件不是档案备份，不能恢复")
     data["version"] = library_version(data)
     settings = data.get("settings", {})
     check_settings(settings)

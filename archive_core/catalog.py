@@ -214,6 +214,8 @@ def parse_records(text):
     if text[0] in "[{":
         data = json.loads(text)
         if isinstance(data, dict):
+            if data.get("type") in ("mirror_snapshot", "operation_bundle", "operation_result"):
+                raise ValueError("助手交换文件不能作为旧记录导入")
             data = data.get("works") or data.get("items") or [data]
         for item in data:
             if not isinstance(item, dict):

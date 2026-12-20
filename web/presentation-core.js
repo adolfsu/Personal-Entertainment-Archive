@@ -4,7 +4,7 @@
     isMutation(path, method) {
       return method !== "GET" && (
         /^\/api\/(works|series)(\/|$)/.test(path) ||
-        ["/api/tmdb/import", "/api/import", "/api/import-records", "/api/clear-data",
+        ["/api/tmdb/import", "/api/assistant/apply", "/api/import", "/api/import-records", "/api/clear-data",
           "/api/undo", "/api/backups/restore", "/api/recover/new-start", "/api/settings"].includes(path)
       );
     },
