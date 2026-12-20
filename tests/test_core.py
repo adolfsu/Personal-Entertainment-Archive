@@ -48,9 +48,12 @@ if (server.BASE_DIR != TMP or server.LIB_PATH != os.path.join(TMP, "data", "libr
     raise RuntimeError("档案测试目录未隔离，已停止运行")
 
 # 退出回调按注册的逆序执行。Windows 必须先关闭本夹具打开的日志，再删除目录。
-for handler in server.LOG.handlers:
-    if os.path.dirname(getattr(handler, "baseFilename", "")) == server.LOG_DIR:
-        atexit.register(handler.close)
+@atexit.register
+def close_test_logs():
+    for handler in list(server.LOG.handlers):
+        if os.path.dirname(getattr(handler, "baseFilename", "")) == server.LOG_DIR:
+            server.LOG.removeHandler(handler)
+            handler.close()
 
 BASE_URL = ""
 
@@ -75,8 +78,12 @@ def http_json(method, path, body=None):
 
 
 def clean():
+    # POSIX 可以 unlink 打开的文件，原 handler 随后仍写向已删除的 inode；
+    # Windows 则拒绝删除。先释放夹具自己的句柄，再按生产逻辑重建。
+    close_test_logs()
     for sub in ("data", "backups", "logs"):
         shutil.rmtree(os.path.join(TMP, sub), ignore_errors=True)
+    server.setup_logging()
     server._proxy_cache["value"] = None
     server._proxy_cache["at"] = 0
     server._proxy_cache["source"] = ""
@@ -1047,6 +1054,14 @@ class TestVersionAndLogs(ServerCase):
         self.assertNotIn("sk-supersecret123456", text)
         self.assertNotIn("abcdef123456", text)
         self.assertIn("***", text)
+
+    def test_log_reopens_current_file_after_fixture_reset(self):
+        server.log_event("test", "before-reset")
+        clean()
+        server.log_event("test", "after-reset")
+        text = read_bytes(os.path.join(server.LOG_DIR, "app.log")).decode("utf8")
+        self.assertIn("after-reset", text)
+        self.assertNotIn("before-reset", text)
 
     def test_log_write_failure_does_not_raise(self):
         try:
