@@ -123,6 +123,27 @@ class TestCatalog(core.ServerCase):
                 self.assertEqual(len(server.load_library()['works']), 9)
                 self.assertEqual(core.http_json('POST', '/api/tmdb/import', body)[0], 409)
 
+    def test_season_identity_resolves_directly_and_matches(self):
+        from test_tmdb_api import DoctorYClient
+        with patch.object(server, '_tmdb_client', DoctorYClient(core.TMP)):
+            ref = dict(source='tmdb', kind='season', id='82765:7')
+            draft = self.request('POST', 'resolve', dict(source='tmdb', category='movie', ref=ref))['draft']
+            self.assertEqual(draft['source']['id'], ref['id'])
+            self.assertEqual(draft['title'], 'Doctor Y 第7季')
+            p = self.request('POST', 'tmdb/preview', dict(apiPreviewId=draft['apiPreviewId']))
+            self.assertEqual(p['identity'], {'id': '82765:7', 'type': 'season'})
+
+    def test_disagreeing_ratings_do_not_replay_history(self):
+        bundle = self.bundle()
+        op = bundle['operations'][2]
+        bundle['operations'] = [op, dict(op, score=6), op]
+        lib = server.load_library()
+        for _ in range(2):
+            result = server.plan_assistant(lib, bundle)
+            self.assertEqual(result['items'][1]['state'], 'conflict')
+        self.assertEqual(len(lib['works'][0]['ratingHistory']), 1)
+        self.assertFalse(result['changed'])
+
     def test_T08_mirror_is_readonly_and_whitelisted(self):
         lib = server.load_library()
         lib['works'][0].update(bgm={'url': 'private.mp3'}, cover='private.jpg',

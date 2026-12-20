@@ -1,6 +1,7 @@
 /* 书签资料预览、补录和已有条目合并。异步操作复用录入窗口的查询标识和提交锁。 */
 (() => {
   function tmdbKindLabel(draft) {
+    if (draft.source?.type === "season") return "分季";
     return ((draft.source || {}).type === "tv") ? "电视剧" : "电影";
   }
   function tmdbInfoValue(draft, keys) {
@@ -183,11 +184,11 @@
     const d = p.draft;
     if (p.seasons) {
       const { rows, failedSeasons } = p.seasons;
-      return `<div class="tmdb-preview-card"><h4>${esc(d.title)} · 分季预览</h4>
-        ${rows.map(r => `<p>${esc(r.title)} · ${esc(r.year)} · ${esc(r.episodes)} 集 · ${esc(r.reason)}</p>`).join("")}
+      return `<div class="tmdb-preview-card"><div class="tmdb-preview-main"><h4>${esc(d.title)} · 分季预览</h4><div class="tmdb-preview-facts">
+        ${rows.map(r => `<div>${esc(r.title)} · ${esc(r.year)} · ${esc(r.episodes)} 集 · ${esc(r.reason)}</div>`).join("")}</div>
         ${failedSeasons.length ? `<p class="tmdb-warning">获取失败，跳过季号：${failedSeasons.join("、")}</p>` : ""}
-        <button type="button" class="btn btn-primary" id="seasonBatch" ${rows.length ? "" : "disabled"}>确认导入系列与各季</button>
-        <button type="button" class="btn btn-ghost" id="singleShow">改用整剧条目</button></div>`;
+        <div class="tmdb-preview-actions"><button type="button" class="btn btn-primary" id="seasonBatch" ${rows.length ? "" : "disabled"}>确认导入系列与各季</button>
+        <button type="button" class="btn btn-ghost" id="singleShow">改用整剧条目</button></div></div></div>`;
     }
     const kind = tmdbKindLabel(d);
     const cover = d.previewUrl || d.coverUrl || "";

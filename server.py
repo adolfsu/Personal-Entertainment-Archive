@@ -2149,12 +2149,17 @@ def _tmdb_text(value, max_len, label, required=False):
 
 
 def _tmdb_detail_info(url):
-    """只接受 TMDB 的 movie/tv 数字 ID 详情页，返回规范化地址。"""
+    """只接受 TMDB 的电影、整剧或分季详情页，返回规范化地址。"""
     raw = str(url or "").strip()
     if not raw:
         raise ValueError("缺少 TMDB 来源地址")
     if len(raw) > 500:
         raise ValueError("TMDB 来源地址过长")
+    season = re.fullmatch(r"https://(?:www\.)?themoviedb\.org/tv/([1-9][0-9]{0,11})/season/"
+                          r"(0|[1-9][0-9]{0,5})/?(?:\?language=zh-CN)?", raw)
+    if season:
+        identity = ":".join(season.groups())
+        return "season", identity, "https://www.themoviedb.org/" + tmdb_api.season_path(identity)
     m = TMDB_DETAIL_RE.fullmatch(raw)
     if not m:
         raise ValueError("来源地址不是合法的 TMDB movie/tv 详情页")

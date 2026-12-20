@@ -136,7 +136,7 @@ def _new_work(lib, raw, normalize_work):
     return work
 
 
-def _operation(lib, op, row, *, normalize_work, related_series, merge_record_group, record_rating, now_iso):
+def _operation(lib, op, row, rating_targets, *, normalize_work, related_series, merge_record_group, record_rating, now_iso):
     _require(isinstance(op, dict), '操作不是对象')
     action = op.get('op')
     _require(action in ('create_work', 'append_experience', 'set_rating'), '不支持此操作（禁止删除或覆盖）')
@@ -157,7 +157,7 @@ def _operation(lib, op, row, *, normalize_work, related_series, merge_record_gro
         for other in lib['works']:
             if other.get('category') != work['category']:
                 continue
-            titles = [other['title'], other.get('originalTitle'), *other.get('aliases', [])]
+            titles = [other['title'], other.get('originalTitle'), *(other.get('aliases') or [])]
             if any(isinstance(s, str) and s.strip().casefold() in names for s in titles):
                 row['targetWorkId'] = other['id']
                 return 'conflict', f"疑似重复《{other['title']}》，请人工核对；不自动合并或新建"
@@ -180,6 +180,9 @@ def _operation(lib, op, row, *, normalize_work, related_series, merge_record_gro
         _require(set(op) == {'op', 'targetWorkId', 'score'} and type(op['score']) in (int, float), '评分字段无效')
         score = catalog.rating_score(op['score'], strict=True)
         row.update(previous=work['rating'], score=score)
+        if wid in rating_targets and rating_targets[wid] != score:
+            return 'conflict', '同包内同一作品有不同评分，请核对后单独提交'
+        rating_targets[wid] = score
         if not record_rating(work, score, 'Muse 导入'):
             return 'duplicate', '评分相同，未追加历史'
         reason = '更新评分'
@@ -202,11 +205,12 @@ def plan(lib, bundle, **catalog_functions):
     """只修改本次请求的私有档案副本。每项在目录变更前完成校验，调用方负责一次性提交。"""
     validate_bundle(bundle)
     rows = []
+    rating_targets = {}
     counts = dict(created=0, updated=0, skipped=0, failed=0)
     for i, op in enumerate(bundle['operations'], 1):
         row = dict(index=i, op='unknown')
         try:
-            state, reason = _operation(lib, op, row, **catalog_functions)
+            state, reason = _operation(lib, op, row, rating_targets, **catalog_functions)
         except provenance.Conflict as error:
             state, reason = 'conflict', str(error)
         except ValueError as error:
