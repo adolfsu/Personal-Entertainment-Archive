@@ -202,6 +202,18 @@ class TestSearch(core.ServerCase):
                 rows, _ = self.search_fixture(upstream, [category], source)
                 self.assertCountEqual([(r['ref']['id'], r['aggregateCategory']) for r in rows], expected)
 
+    def test_T07_candidate_limits_and_dedup(self):
+        with mock.patch.object(server, 'http_json', return_value=[{'id': n, 'title': str(n)} for n in range(1, 60)]):
+            self.assertEqual(len(server.douban_search('合成', 'movie')), 50)
+        def upstream(url, **kwargs):
+            self.assertIn('max_results=30', url)
+            start = 1 if 'type=6' in url else 29
+            return {'list': [{'id': n, 'name': str(n)} for n in range(start, start + 30)]}
+        with mock.patch.object(server, 'http_json', side_effect=upstream):
+            rows = server.bangumi_search('合成', 'movie')
+            self.assertEqual(len(rows), 50)
+            self.assertEqual(len({r['ref']['id'] for r in rows}), 50)
+
     def test_source_diagnostics_preserve_empty_degraded_and_restricted_results(self):
         from archive_core import sources
         from urllib.error import HTTPError

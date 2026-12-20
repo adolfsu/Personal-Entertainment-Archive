@@ -70,7 +70,7 @@ _BANGUMI_CHANNELS = {1: "book", 2: "anime", 4: "game", 6: "movie"}
 def _bangumi_fetch_type(keyword, t, *, ua_bgm, resolve_proxy, search_json):
     """查 Bangumi 某一 type 的搜索结果；请求失败时直接抛出，由调用方决定降级。"""
     url = ("https://api.bgm.tv/search/subject/" + quote(keyword) +
-           f"?type={t}&responseGroup=large&max_results=10")
+           f"?type={t}&responseGroup=large&max_results=30")
     j = search_json(url, headers={"User-Agent": ua_bgm}, proxy=resolve_proxy(), timeout=8)
     channel = _BANGUMI_CHANNELS.get(t)
     if isinstance(j, dict) and "list" not in j and j.get("results") == 0:
@@ -202,7 +202,7 @@ def bangumi_search(keyword, category, *, categories, _bangumi_fetch_type, image_
         raise errors[0]
     if category == "movie":
         out = _bangumi_rank(out, keyword)
-    return out[:10]
+    return out[:50]
 
 
 def bangumi_draft(ref, *, ua_bgm, _creators_from_infobox, _infobox_pairs, http_json, image_proxy_url,
@@ -500,7 +500,7 @@ def douban_search(keyword, category, *, search_json):
     url = base + "/j/subject_suggest?q=" + quote(keyword)
     raw = search_json(url, headers={"Referer": base + "/"})
     out = []
-    rows = _search_rows(raw)[:12]
+    rows = _search_rows(raw)[:50]
     if rows and not any(isinstance(it.get("title"), str) and it["title"].strip() for it in rows):
         note("unknown")
         return []
