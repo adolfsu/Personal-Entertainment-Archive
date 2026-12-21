@@ -13,7 +13,7 @@
     </div>
     <div class="tip" id="importStatus" role="status" hidden></div>
     <div class="settings-caption"><h4>Muse · 助手交换</h4></div>
-    <p class="tip">仅导出基本资料与经历摘要，不含图片、音乐和设置。镜像不能用来恢复档案。</p>
+    <p class="tip">镜像含基本资料、经历摘要和已知封面直链，不含图片文件、音乐和设置。镜像不能用来恢复档案。</p>
     <div class="media-cleanup-actions">
       <a class="btn" href="/api/assistant/mirror">导出轻量镜像 JSON</a>
       <label class="btn settings-upload">预览操作包<input type="file" id="museFile" accept=".json,application/json"></label>
@@ -235,6 +235,13 @@
       if (!lastResult) return;
       const { created, updated, skipped, failed } = lastResult;
       status.textContent = `上次确认：新增 ${created} · 更新 ${updated} · 跳过 ${skipped} · 失败 ${failed}`;
+      const covers = lastResult.coverSummary;
+      if (covers && Object.values(covers).some(Boolean)) {
+        status.textContent += `。封面：新建 ${covers.created} · 补齐 ${covers.filled} · 跳过 ${covers.skipped} · 失败 ${covers.failed}`;
+        const errors = lastResult.items.filter(i => i.coverStatus === "failed");
+        for (const item of errors.slice(0, 3)) status.textContent += `；#${item.index} ${item.title}：${item.coverReason}`;
+        if (errors.length > 3) status.textContent += "；完整原因见结果 JSON";
+      }
       button.onclick = () => {
         const link = document.createElement("a");
         link.href = URL.createObjectURL(new Blob([JSON.stringify(lastResult, null, 2)], {type:"application/json"}));
@@ -247,7 +254,7 @@
     function museSummary(p) {
       const groups = {created:"新增", updated:"更新", duplicate:"重复", matched:"匹配", conflict:"冲突", failed:"失败"};
       const lines = [p.sourceRevision !== p.baseRevision ? "已按当前版本重新预览。" : "版本一致。",
-        "仅保存新增和更新；冲突请另行人工核对。"];
+        "保存新增和更新；仅为唯一匹配且无封面的作品补图。冲突请另行核对。"];
       for (const [state, label] of Object.entries(groups)) {
         const items = p.items.filter(i => i.state === state);
         lines.push(`\n${label}（${items.length}）`);
@@ -256,6 +263,7 @@
             i.date ? ` ${i.date} · ${i.status} · ${i.content}` :
             i.category ? ` ${i.category} ${i.year} ${i.refs.map(r => [r.provider,r.kind,r.id].join("/")).join("、")} ${i.seriesLinks.map(l => l.id).join("、")}` : "";
           lines.push(`#${i.index} ${i.title || i.targetWorkId || i.op}${detail}：${i.reason}`);
+          if (i.coverReason) lines.push(`封面：${i.coverReason}${i.coverUrl ? "\n" + i.coverUrl : ""}`);
         }
       }
       return lines.join("\n");
@@ -288,7 +296,7 @@
         if (!result.ok) return toast(result.error || "请重新预览", true);
         lastResult = result;
         renderResult();
-        toast("结果已生成，可下载 JSON");
+        toast(result.coverSummary?.failed ? "档案已处理，部分封面失败，请查看结果" : "结果已生成，可下载 JSON");
       } catch (error) {
         toast(error instanceof SyntaxError ? "操作包不是有效 JSON" : "操作未完成，请刷新核对档案", true);
       } finally {

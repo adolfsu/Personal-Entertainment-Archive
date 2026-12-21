@@ -419,7 +419,7 @@
           <input id="setProxy" value="${esc(st.proxy || "auto")}" placeholder="auto / direct / http://127.0.0.1:7897">
           <button class="btn btn-sm" id="checkProxy">检查已保存代理</button>
         </div>
-        <p class="tip">auto 使用自动检测，direct 使用直接连接。检查只针对已保存的代理，不测试 TMDB。</p>
+        <p class="tip">auto 使用自动检测，direct 使用直接连接。TMDB API 与助手导入的 TMDB 海报优先遵循系统代理；无系统代理时才采用手动保存的本机 HTTP 代理。检查按钮不测试 TMDB。</p>
         <div class="tip" id="proxyState" role="status">当前：${esc(window.__proxy || "尚未检测")}</div>
       </div>
       ${sourcesHTML}`;

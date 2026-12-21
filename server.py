@@ -10,6 +10,8 @@ import concurrent.futures
 import difflib
 import functools
 import hashlib
+import http.client
+import ssl
 import html as _html
 import io
 import csv
@@ -37,7 +39,7 @@ from datetime import datetime, timedelta
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
 from urllib.error import HTTPError, URLError
-from urllib.parse import parse_qs, quote, unquote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urljoin, urlparse
 from urllib.request import Request, build_opener, ProxyHandler
 
 import update_release
@@ -891,8 +893,171 @@ def _image_size(body):
     return None
 
 
-def _download_image(url, referer=None, timeout=10, want_proxy=False):
-    """下载图片。Bangumi 图片直连必超时，有代理时只走代理，不再白等一轮直连。"""
+_public_image_slots = threading.BoundedSemaphore(4)
+_IMAGE_MIME = {'.jpg': 'image/jpeg', '.png': 'image/png', '.webp': 'image/webp', '.gif': 'image/gif'}
+
+
+class ImageFailure(ValueError):
+    """可向用户展示的下载错误，不附带请求内容。"""
+    def __init__(self, message, *, allow_resize=False):
+        super().__init__(message)
+        self.allow_resize = allow_resize
+
+
+def _remaining(deadline):
+    seconds = deadline - time.monotonic()
+    if seconds <= 0:
+        raise TimeoutError
+    return seconds
+
+
+_TMDB_IMAGE_HOSTS = ('image.tmdb.org', 'media.themoviedb.org')
+
+
+def _public_connection(parts, deadline):
+    # 仅允许固定 TMDB 图片域名使用既有代理，不能由操作包指定代理或隧道目标。
+    host = parts.hostname
+    secure = parts.scheme == 'https'
+    port = 443 if secure else 80
+    proxy = None
+    if secure and host in _TMDB_IMAGE_HOSTS:
+        try:
+            route, proxy = tmdb_api._connection_route(host, tmdb_proxy)
+        except tmdb_api.TMDBError:
+            raise ImageFailure('TMDB 图片代理配置无效，请检查系统或 PEA 代理') from None
+    addresses = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    if not addresses or not all(provenance.public_address(a[4][0]) for a in addresses):
+        raise ImageFailure('域名解析到本机、内网或非公网地址')
+    family, kind, proto, _, address = min(addresses, key=lambda a: a[0] != socket.AF_INET)
+    if proxy:
+        label = '系统代理' if route == 'system' else 'PEA 代理'
+        # CONNECT 固定为已校验的公网地址，TLS SNI、证书校验与 HTTP Host 使用原域名。
+        conn = http.client.HTTPConnection(*proxy, timeout=_remaining(deadline))
+        target = f'[{address[0]}]' if family == socket.AF_INET6 else address[0]
+        conn.set_tunnel(target, port)
+        try:
+            conn.connect()
+        except (OSError, http.client.HTTPException) as exc:
+            conn.close()
+            reason = '超时' if isinstance(exc, TimeoutError) else '失败'
+            raise ImageFailure(f'{label}建立 TMDB 图片隧道{reason}，请检查代理设置') from None
+        sock = conn.sock
+    else:
+        conn = http.client.HTTPConnection(host, port, timeout=_remaining(deadline))
+        sock = socket.socket(family, kind, proto)
+    try:
+        if not proxy:
+            sock.settimeout(_remaining(deadline))
+            sock.connect(address)
+        if secure:
+            context = ssl.create_default_context()
+            sock.settimeout(_remaining(deadline))
+            sock = context.wrap_socket(sock, server_hostname=host)
+        sock.settimeout(_remaining(deadline))
+        conn.sock = sock
+        conn.auto_open = False
+        return conn
+    except Exception:
+        sock.close()
+        raise
+
+
+def _public_image(url, deadline, limit):
+    tmdb_only = False
+    for hop in range(4):
+        try:
+            parts = provenance.cover_link(url)
+        except ValueError as exc:
+            raise ImageFailure(str(exc)) from None
+        if tmdb_only and (parts.scheme != 'https' or parts.hostname not in _TMDB_IMAGE_HOSTS):
+            raise ImageFailure('TMDB 封面重定向超出受信图片域名')
+        tmdb_only = parts.scheme == 'https' and parts.hostname in _TMDB_IMAGE_HOSTS
+        conn = _public_connection(parts, deadline)
+        try:
+            path = (parts.path or '/') + ('?' + parts.query if parts.query else '')
+            headers = {'User-Agent': UA, 'Host': parts.netloc, 'Accept': ', '.join(_IMAGE_MIME.values()),
+                       'Connection': 'close', 'Accept-Encoding': 'identity'}
+            conn.request('GET', path, headers=headers)
+            with conn.getresponse() as response:
+                if response.status in (301, 302, 303, 307, 308):
+                    target = response.getheader('Location')
+                    if not target or hop == 3:
+                        raise ImageFailure('封面重定向无效或超过 3 次')
+                    url = urljoin(url, target)
+                    continue
+                if response.status != 200:
+                    raise ImageFailure(f'图片服务器返回 HTTP {response.status}', allow_resize=response.status == 404)
+                mime = (response.getheader('Content-Type') or '').split(';')[0].strip().lower()
+                if mime not in _IMAGE_MIME.values():
+                    raise ImageFailure('响应不是支持的图片类型')
+                length = response.getheader('Content-Length')
+                if length and (not length.isdecimal() or len(length) > 12):
+                    raise ImageFailure('封面长度无效')
+                if length and int(length) > limit:
+                    raise ImageFailure('封面超出大小限制', allow_resize=True)
+                raw = bytearray()
+                while len(raw) <= limit:
+                    _remaining(deadline)
+                    chunk = response.read1(min(65536, limit + 1 - len(raw)))
+                    if not chunk:
+                        break
+                    raw.extend(chunk)
+                if len(raw) > limit:
+                    raise ImageFailure('封面超出大小限制', allow_resize=True)
+                if length and len(raw) != int(length):
+                    raise ImageFailure('封面传输不完整')
+                body = bytes(raw)
+                ext = _image_ext(body, '')
+                size = _image_size(body)
+                if len(body) < 800 or not size or _IMAGE_MIME[ext] != mime or size[0] * size[1] > 50_000_000:
+                    raise ImageFailure('图片内容无效、大小超限或与声明类型不符')
+                return body
+        finally:
+            conn.close()
+
+
+def _bounded_public_image(url, timeout, limit):
+    # 系统 DNS 和慢速响应可能超出套接字超时；后台只读且不接触档案或素材。
+    if not _public_image_slots.acquire(blocking=False):
+        raise ImageFailure('图片下载繁忙，请稍后重试')
+    deadline = time.monotonic() + timeout
+    future = concurrent.futures.Future()
+
+    def read():
+        try:
+            future.set_result(_public_image(url, deadline, limit))
+        except Exception as exc:
+            future.set_exception(exc)
+        finally:
+            _public_image_slots.release()
+
+    try:
+        threading.Thread(target=read, daemon=True).start()
+    except RuntimeError:
+        _public_image_slots.release()
+        raise ImageFailure('无法启动图片下载') from None
+    try:
+        return future.result(timeout=_remaining(deadline))
+    except ImageFailure:
+        raise
+    except TimeoutError:
+        raise ImageFailure('封面下载超时') from None
+    except socket.gaierror:
+        raise ImageFailure('封面域名解析失败') from None
+    except ssl.SSLError:
+        raise ImageFailure('封面 HTTPS 握手或证书验证失败') from None
+    except ConnectionResetError:
+        raise ImageFailure('封面连接被重置，请检查网络或代理') from None
+    except ConnectionRefusedError:
+        raise ImageFailure('封面连接被拒绝') from None
+    except Exception:
+        raise ImageFailure('封面连接或传输失败') from None
+
+
+def _download_image(url, referer=None, timeout=10, want_proxy=False, *, public_limit=None):
+    """外部文件中的图片链接走受限公网传输；站点适配器保留原有代理策略。"""
+    if public_limit is not None:
+        return _bounded_public_image(url, timeout, public_limit)
     host = (urlparse(url).hostname or "").lower()
     is_bgm = host.endswith("bgm.tv")
     proxy_url = None
@@ -980,15 +1145,111 @@ def save_cover(url, referer=None, proxy=False, timeout=10):
             break
     if not body:
         return None
+    return store_cover_bytes(body, url)[0]
+
+
+def store_cover_bytes(body, url):
     ext = _image_ext(body, url)
     # 同一地址的内容可能已经改变，不能覆盖旧快照仍引用的封面。
     name = hashlib.sha256(body).hexdigest()[:16] + ext
-    ensure_dirs()
     try:
-        store_media("covers", name, body)
+        ensure_dirs()
+        created = store_media("covers", name, body)
     except Exception:
-        return None
-    return "covers/" + name
+        return None, False
+    return "covers/" + name, created
+
+
+def prepare_cover_downloads(rows):
+    """只在确认后、档案锁外下载。总量、整批时间及等待网络的线程数均有界。"""
+    deadline = time.monotonic() + 12
+    budget = 2 * BACKGROUND_IMAGE_LIMIT
+    images, failures, resolved = {}, {}, {}
+    for row in rows:
+        if row.get('coverStatus') != 'pending':
+            continue
+        url = row['coverUrl']
+        if url in images:
+            if url in resolved:
+                row['downloadedUrl'] = resolved[url]
+            continue
+        if url in failures:
+            row.update(coverStatus='failed', coverReason=failures[url])
+            continue
+        try:
+            if budget < 800:
+                raise ImageFailure('已达本包封面容量上限')
+            timeout = min(5, deadline - time.monotonic())
+            if timeout <= 0:
+                raise ImageFailure('本包封面下载时间已用完')
+            limit = min(budget, BACKGROUND_IMAGE_LIMIT)
+            try:
+                body = _download_image(url, timeout=timeout, public_limit=limit)
+            except ImageFailure as exc:
+                # 仅原图不存在或过大时换尺寸；连接、鉴权、安全检查失败绝不改道重试。
+                parts = provenance.cover_link(url)
+                if not (parts.scheme == 'https' and parts.hostname in _TMDB_IMAGE_HOSTS
+                        and re.fullmatch(r'/t/p/original/[A-Za-z0-9_-]+[.](?:jpg|png|webp)', parts.path)
+                        and not parts.query and exc.allow_resize):
+                    raise
+                fallback = url.replace('/t/p/original/', '/t/p/w500/', 1)
+                remaining = min(5, deadline - time.monotonic())
+                if remaining <= 0:
+                    raise ImageFailure('本包封面下载时间已用完') from None
+                body = _download_image(fallback, timeout=remaining, public_limit=limit)
+                row['downloadedUrl'] = resolved[url] = fallback
+            budget -= len(body)
+            images[url] = body
+        except ImageFailure as exc:
+            failures[url] = str(exc)
+            row.update(coverStatus='failed', coverReason=str(exc))
+    return images
+
+
+@contextmanager
+def bind_import_covers(lib, result, images):
+    """媒体锁覆盖存储和档案提交；提交失败只撤回这一次新建的文件。"""
+    added, keys = [], set()
+    previous = result['baseRevision']
+    works = {w['id']: w for w in lib['works']}
+    with _media_lock:
+        try:
+            for row in result['items']:
+                if row.get('coverStatus') != 'pending':
+                    continue
+                url = row['coverUrl']
+                work = works[row['targetWorkId']]
+                path, created = store_cover_bytes(images[url], url)
+                if not path:
+                    row.update(coverStatus='failed', coverReason='封面文件保存失败')
+                    continue
+                if created:
+                    added.append(os.path.join(COVER_DIR, os.path.basename(path)))
+                keys.add(path)
+                # 仅归属封面，不更换原作品主来源，不重绑其他字段。
+                draft = {'source': {'name': 'link'}, 'coverUrl': url}
+                merged = provenance.adopt(work, dict(work, cover=path), draft, via='import')
+                provenance.record_cover(merged, row.get('downloadedUrl', url))
+                merged['updatedAt'] = now_iso()
+                work.update(merged)
+                if row['state'] == 'matched':
+                    row.update(coverStatus='filled', coverReason='已补齐已有作品的封面')
+                else:
+                    row.update(coverStatus='created', coverReason='新作封面已保存')
+                if row.get('downloadedUrl'):
+                    row['coverReason'] += '（使用 TMDB w500）'
+            result['changed'] = bool(result['created'] or result['updated'] or keys)
+            yield keys
+        except Exception:
+            # 只有在原档案仍在时才清理；提交后异常不能删除已被引用的图片。
+            if library_revision() != previous:
+                raise
+            for path in added:
+                try:
+                    os.remove(path)
+                except OSError:
+                    log_event('media', 'cover-rollback', 'fail', '新封面清理失败', logging.ERROR)
+            raise
 
 
 # ---------------------------------------------------------------- 资料源入口
@@ -3165,6 +3426,8 @@ class Handler(ArchiveRequestHandler):
                     else:
                         merged["cover"] = w.get("cover") or ""
                     final = normalize_work(merged, existing=dict(w))
+                    if work.get("cover") != existing.get("cover"):
+                        provenance.record_cover(final, provenance.cover_origin(work))
                     provenance.ensure_unique(lib, final, w)
                     lib["works"][i] = final
                     return self.save_work_change(lib, final, changed_media_keys(lib, w, final), previous=w)
@@ -3873,10 +4136,18 @@ class Handler(ArchiveRequestHandler):
                     if row["state"] == "created":
                         row.pop("targetWorkId", None)  # 正式 ID 在保存时分配
                 result.update(type="operation_preview", previewId=provenance.remember_preview(owner, revision, bundle))
-            else:
-                if result["changed"]:
-                    save_library(lib, media_keys=set())
+        if action == "apply":
+            images = prepare_cover_downloads(result["items"])
+            with _lock:
+                if revision != library_revision():
+                    raise provenance.Conflict("下载期间档案已更新，请重新预览")
+                with bind_import_covers(lib, result, images) as media_keys:
+                    if result["changed"]:
+                        check_library(lib)
+                        save_library(lib, media_keys=media_keys)
                 result.update(type="operation_result", revision=library_revision())
+                result['coverSummary'] = {state: sum(row.get('coverStatus') == state for row in result['items'])
+                                          for state in ('created', 'filled', 'skipped', 'failed')}
         return self.send_json(result)
 
     def handle_mirror(self):

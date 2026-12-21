@@ -27,7 +27,7 @@ def _index(view):
 
 def _work(item):
     view = catalog.work_view(item, experience_records=catalog.experience_records)
-    return dict(id=view['id'], category=view.get('category', ''), title=_text(view.get('title')),
+    result = dict(id=view['id'], category=view.get('category', ''), title=_text(view.get('title')),
                 originalTitle=_text(view.get('originalTitle')), aliases=[_text(a) for a in view.get('aliases', [])],
                 year=str(view.get('year') or ''), summary=_text(view.get('summary')), tags=[_text(t) for t in view.get('tags', [])],
                 creators=[dict(name=_text(c.get('name')), role=_text(c.get('role'))) for c in view.get('creators', [])],
@@ -36,6 +36,9 @@ def _work(item):
                 currentExperienceId=view['currentExperienceId'], lastExperienceAt=view['lastExperienceAt'],
                 refs=[dict(provider=p, kind=k, id=i) for p, k, i in sorted(provenance._identities(item))],
                 experiences=_index(view))
+    if url := provenance.cover_origin(item):
+        result['coverUrl'] = url
+    return result
 
 
 def mirror_snapshot(lib, revision):
@@ -71,9 +74,12 @@ def validate_mirror(snapshot):
         _require(isinstance(snapshot[collection], list))
         seen = set()
         for row in snapshot[collection]:
-            _require(isinstance(row, dict) and set(row) == fields)
+            allowed = fields | {'coverUrl'} if collection == 'works' else fields
+            _require(isinstance(row, dict) and fields <= set(row) <= allowed)
             for key, value in row.items():
-                if key == 'rating':
+                if key == 'coverUrl':
+                    provenance.cover_link(value)
+                elif key == 'rating':
                     _require(value is None or (type(value) in (float, int) and 0 <= value <= 10))
                 elif key in nested:
                     _require(isinstance(value, list))
@@ -94,7 +100,7 @@ def validate_mirror(snapshot):
     return snapshot
 
 
-_CREATE = {'category', 'title', 'originalTitle', 'year', 'summary', 'tags', 'aliases', 'creators', 'seriesLinks', 'refs'}
+_CREATE = {'category', 'title', 'originalTitle', 'year', 'summary', 'tags', 'aliases', 'creators', 'seriesLinks', 'refs', 'coverUrl'}
 
 
 def validate_bundle(bundle):
@@ -111,6 +117,11 @@ def _new_work(lib, raw, normalize_work):
     _require(isinstance(raw.get('category'), str) and raw['category'] in catalog.CATEGORIES, '分类无效')
     _require(isinstance(raw.get('title'), str) and raw['title'].strip(), '缺少标题')
     payload = dict(raw)
+    # 不能把远程链接交给 normalize_work，否则预览时就会下载。
+    if 'coverUrl' in payload:
+        url = payload.pop('coverUrl')
+        _require(isinstance(url, str) and re.match(r'(?i)^https?://', url),
+                 'coverUrl 须为非空 HTTP(S) 直链；无封面时请省略字段')
     for key in ('originalTitle', 'summary', 'year'):
         _require(isinstance(raw.get(key, ''), str) or (key == 'year' and type(raw[key]) is int), '作品文本格式不正确')
     for key in ('aliases', 'tags', 'creators'):
@@ -201,11 +212,40 @@ def _operation(lib, op, row, rating_targets, *, normalize_work, related_series, 
     return 'updated', reason
 
 
+def _plan_cover(lib, op, row, pending):
+    if row['op'] != 'create_work' or row['state'] == 'failed' or 'coverUrl' not in op['work']:
+        return
+    url = op['work']['coverUrl']
+    try:
+        provenance.cover_link(url)
+    except ValueError as exc:
+        row.update(coverStatus='failed', coverReason=str(exc))
+        return
+    row['coverUrl'] = url
+    wid = row.get('targetWorkId')
+    if row['state'] not in ('created', 'matched'):
+        row.update(coverStatus='skipped', coverReason='未确认唯一身份，不补封面')
+        return
+    targets = [w for w in lib['works'] if w['id'] == wid]
+    if len(targets) != 1:
+        row.update(coverStatus='skipped', coverReason='目标 ID 不唯一')
+    elif targets[0].get('cover'):
+        row.update(coverStatus='skipped', coverReason='已有封面，不覆盖')
+    elif 'cover' in provenance.locked_fields(targets[0]):
+        row.update(coverStatus='skipped', coverReason='封面字段已锁定')
+    elif wid in pending:
+        row.update(coverStatus='skipped', coverReason='同一作品已有封面请求，仅处理第一条')
+    else:
+        pending.add(wid)
+        row.update(coverStatus='pending', coverReason='确认后下载并' + ('补齐已有作品的封面' if row['state'] == 'matched' else '绑定新作封面'))
+
+
 def plan(lib, bundle, **catalog_functions):
     """只修改本次请求的私有档案副本。每项在目录变更前完成校验，调用方负责一次性提交。"""
     validate_bundle(bundle)
     rows = []
     rating_targets = {}
+    pending = set()
     counts = dict(created=0, updated=0, skipped=0, failed=0)
     for i, op in enumerate(bundle['operations'], 1):
         row = dict(index=i, op='unknown')
@@ -216,6 +256,7 @@ def plan(lib, bundle, **catalog_functions):
         except ValueError as error:
             state, reason = 'failed', str(error)
         row.update(state=state, reason=reason)
+        _plan_cover(lib, op, row, pending)
         rows.append(row)
         counts[state if state in counts else 'skipped'] += 1
-    return dict(items=rows, changed=bool(counts['created'] or counts['updated']), **counts)
+    return dict(items=rows, changed=bool(pending or counts['created'] or counts['updated']), **counts)

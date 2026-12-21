@@ -1,6 +1,7 @@
 """作品资料归属、强身份与限时差异预览。只处理候选和对象，不读写档案。"""
 import hashlib
 import json
+import ipaddress
 import re
 import secrets
 import threading
@@ -8,7 +9,7 @@ import time
 from collections import Counter, OrderedDict
 from copy import deepcopy
 from datetime import datetime, timezone
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 
 FIELDS = ("title", "originalTitle", "year", "summary", "cover", "ratingRef",
@@ -26,6 +27,78 @@ _PREVIEW_LOCK = threading.Lock()
 
 class Conflict(ValueError):
     """未确认的绑定、过期或其他窗口已更改的预览。"""
+
+
+def public_address(value):
+    ip = ipaddress.ip_address(value)
+    if ip.version == 6:
+        if ip.ipv4_mapped:
+            return public_address(ip.ipv4_mapped)
+        if (ip.sixtofour or ip.teredo or ip.is_site_local or ip.scope_id or
+                ip in ipaddress.ip_network('64:ff9b::/96') or ip in ipaddress.ip_network('64:ff9b:1::/48')):
+            return False
+    return ip.is_global and not (ip.is_reserved or ip.is_multicast or ip.is_unspecified or ip.is_loopback or ip.is_link_local)
+
+
+def cover_link(url):
+    """无网络的公开直链检查；实际请求还需逐跳解析并固定公网地址。"""
+    if not isinstance(url, str) or not url or len(url) > 2048 or re.search(r'[\s\x00-\x1f\x7f\\]', url):
+        raise ValueError('封面链接格式无效或过长')
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname or ''
+        port = parts.port
+    except ValueError:
+        raise ValueError('封面链接格式无效') from None
+    authority = f'[{host}]' if ':' in host else host
+    if port is not None:
+        authority += f':{port}'
+    if (parts.scheme not in ('http', 'https') or not host or parts.username is not None or '#' in url
+            or parts.netloc.lower() != authority or len(host) > 253
+            or port not in (None, 443 if parts.scheme == 'https' else 80) or not url.isascii() or '%' in host
+            or re.search(r'(?i)(?:token|signature|api[_-]?key|credential|authorization|password|[?&](?:key|sig|auth))=',
+                         unquote(url))):
+        raise ValueError('只接受公开 HTTP(S) 默认端口直链，禁止凭据、签名或片段')
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        labels = host.lower().split('.')
+        if (len(labels) < 2 or labels[-1] in ('localhost', 'local', 'internal', 'lan', 'home', 'arpa')
+                or not re.fullmatch(r'[a-z][a-z0-9-]*', labels[-1])
+                or not all(re.fullmatch(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?', label) for label in labels)):
+            raise ValueError('封面地址不是公开域名')
+    else:
+        if not public_address(address):
+            raise ValueError('禁止本机、内网及非公网封面地址')
+    return parts
+
+
+def record_cover(item, url):
+    """将 URL 与当前本地文件绑定；不扩展严格的 provenance v1 字段。"""
+    source = dict(_source(item))
+    source.pop('coverUrl', None)
+    source.pop('coverFile', None)
+    if url and item.get('cover'):
+        try:
+            cover_link(url)
+        except ValueError:
+            pass
+        else:
+            source.update(coverUrl=url, coverFile=item['cover'].lstrip('/'))
+    item['source'] = source
+
+
+def cover_origin(item):
+    source = _source(item)
+    cover = (item.get('cover') or '').lstrip('/')
+    if source.get('coverFile', cover) != cover:
+        return None
+    url = source.get('coverUrl') or (cover if cover.startswith(('http://', 'https://')) else None)
+    try:
+        cover_link(url)
+    except ValueError:
+        return None
+    return url
 
 
 def _source(work):
@@ -543,6 +616,8 @@ def apply_preview(work, body, revision, save_cover):
             merged["ratingMeta"] = dict(draft["ratingMeta"])
         merged[key] = deepcopy(value)
     changed = _changed(work, merged)
+    if "cover" in changed:
+        record_cover(merged, draft.get("cover"))
     if changed:
         merged = adopt(work, merged, draft)
         merged["updatedAt"] = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")

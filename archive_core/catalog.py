@@ -383,6 +383,7 @@ def normalize_details(item, payload, *, apply_bgm, apply_immersive_background, f
     item["tags"] = [t for t in (payload.get("tags", item.get("tags")) or []) if t]
     creators = payload.get("creators", item.get("creators")) or []
     item["creators"] = [c for c in creators if c and c.get("name")]
+    old_origin = provenance.cover_origin(item)
     item["source"] = payload.get("source") or item.get("source") or {"name": "manual", "label": "手动"}
     for key in ("infobox", "userFields"):
         fields = payload.get(key, item.get(key)) or []
@@ -394,10 +395,18 @@ def normalize_details(item, payload, *, apply_bgm, apply_immersive_background, f
         cover = payload.get("coverUrl")
     if cover is None:
         cover = item.get("cover")
+    previous_cover = item.get("cover")
+    origin = None
     if cover and not str(cover).startswith(("covers/", "/covers/")):
         local = save_cover(cover, referer=payload.get("coverReferer"), proxy=bool(payload.get("coverProxy")))
-        cover = local or item.get("cover")
+        if local:
+            origin = cover
+        cover = local or previous_cover
     item["cover"] = cover or ""
+    if origin or (previous_cover and cover != previous_cover):
+        provenance.record_cover(item, origin)
+    elif previous_cover and old_origin:
+        provenance.record_cover(item, old_origin)
     item["createdAt"] = item.get("createdAt") or now_iso()
     item["updatedAt"] = now_iso()
     fill_item_defaults(item)
