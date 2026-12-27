@@ -29,6 +29,13 @@ Thumbs.db
 /desktop/target/
 /desktop/gen/
 dist/
+/娱乐档案.exe
+.env
+.env.*
+!.env.example
+config.local.json
+settings.local.json
+local.settings.json
 
 # Archived handoff notes and isolated demo; the project source lives at the root.
 /PEA-Muse/

@@ -61,9 +61,9 @@
 
 ### 方式一：带便携运行时（推荐给"拷走就能用"的场景）
 
-项目目录里放一份 `runtime\python\python.exe`（Windows 便携版 Python），双击 `娱乐档案.exe` 即可，无需安装 Python。桌面版使用 WebView2 显示档案页面，并在关闭窗口时结束它启动的本地服务；`启动.bat` 是同一入口。
+把源码构建出的 `娱乐档案.exe` 放在项目根目录，并放入 `runtime\python\python.exe`（Windows 便携版 Python），即可双击运行，无需安装 Python。桌面版使用 WebView2 显示档案页面，并在关闭窗口时结束它启动的本地服务；`启动.bat` 是同一入口。源码仓库不包含生成的 exe。
 
-桌面控制台会先显示窗口，后台服务就绪后自动打开档案网页。可在窗口中停止、重启、检查更新或查看日志。关闭网页后，仍可在控制台管理服务。退出时可直接关闭控制台并确认停止。默认地址被占用时，控制台会自动换用可用地址。
+桌面窗口会先显示启动页，后台服务就绪后自动打开档案网页。可在「档案」菜单或「设置 → 关于与更新」查看服务状态、重启或停止服务、打开项目目录与日志。关闭桌面窗口会结束本次启动的服务及其子进程；默认端口被其他程序占用时不会接管该服务。
 
 > 公开仓库里**没有** `runtime/`：它约 43 MB、几千个文件，超过 GitHub 网页上传的单文件 / 文件数限制。需要的话自己下载 Windows embeddable Python 解压到 `runtime\python\`，或直接用方式二。
 
@@ -90,7 +90,6 @@ python server.py
 娱乐档案/
 ├─ server.py          # 本地服务入口与兼容接口
 ├─ archive_core/      # 档案校验、存储、备份撤销、作品系列、外部资料和 HTTP
-├─ 娱乐档案.exe        # Tauri + WebView2 桌面窗口
 ├─ 启动.bat            # 兼容原来的 Windows 启动入口
 ├─ desktop.ps1         # Upscayl 成图后处理兼容脚本
 ├─ desktop/            # Tauri 桌面壳源码与构建配置
@@ -124,6 +123,13 @@ python server.py
 └─ VERSION
 ```
 
+源码仓库不跟踪生成的 `娱乐档案.exe`。需要桌面版时，在 Windows 上安装 Rust 工具链与 WebView2 Runtime 后运行：
+
+```powershell
+cargo build --locked --release --manifest-path desktop/Cargo.toml
+Copy-Item desktop/target/release/pea-desktop.exe 娱乐档案.exe
+```
+
 ## 仓库与获取
 
 公开仓库只放**能跑起来的代码和文档**，不含任何个人档案数据：
@@ -139,8 +145,8 @@ python server.py        # 首次运行会自建 data/、backups/、logs/
 
 克隆下来的仓库没有 `runtime/`（约 43 MB、上千文件，超出仓库体积与网页上传限制）。两种跑法：
 
-1. 本机已有 Python 3.9+：直接 `python server.py`，或双击 `娱乐档案.exe`。桌面版需要 WebView2 Runtime。
-2. 想"拷走就能用"：将 Windows embeddable Python 解压到 `runtime\python\`，再双击 `娱乐档案.exe`。
+1. 本机已有 Python 3.9+：直接 `python server.py`。
+2. 使用桌面版：按上文命令从 `desktop/` 构建 exe，再双击；桌面版需要 WebView2 Runtime。若不安装 Python，可另行放入 Windows embeddable Python 到 `runtime\python\`。
 
 发布范围、排除项与同步方式见 [发布说明.md](发布说明.md)。
 

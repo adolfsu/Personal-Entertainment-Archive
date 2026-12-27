@@ -177,7 +177,7 @@
   function bindUpscaleControls() {
     const panel = panelFor("media");
     const status = el("#upscaleStatus"), groupsEl = el("#upscaleGroups");
-    let catalog = null, job = null, selected = null, timer = null;
+    let catalog = null, job = null, selected = null, timer = null, active = true;
     const busy = () => !!job?.active;
     function render() {
       if (!catalog) return;
@@ -193,12 +193,13 @@
     async function catalogLoad() {
       const result = await api("/api/upscale/catalog");
       if (!result.ok) { status.textContent = result.error || "分组读取失败"; return; }
+      if (!Array.isArray(result.groups)) { status.textContent = result.error || "分组读取失败"; return; }
       catalog = result;
       if (!catalog.groups.some(row => row.id === selected)) selected = catalog.groups.find(row => row.count)?.id || catalog.groups[0]?.id;
       render();
     }
     async function poll() {
-      if (!panel.isConnected) { clearInterval(timer); return; }
+      if (!active || !panel.isConnected) { clearInterval(timer); timer = null; return; }
       const result = await api("/api/upscale/status");
       if (!result.ok) { status.textContent = result.error || "状态读取失败"; return; }
       job = result;
@@ -227,6 +228,7 @@
     el("#upscaleIssues").onclick = () => { el("#upscaleIssueText").textContent = job?.issues?.join("\n") || ""; el("#upscaleIssueDetails").hidden = false; el("#upscaleIssueDetails").open = true; };
     timer = setInterval(poll, 900);
     Promise.all([poll(), catalogLoad()]);
+    return () => { active = false; if (timer !== null) clearInterval(timer); timer = null; };
   }
 
   const sourcesHTML = `
@@ -614,6 +616,7 @@
       if (!discard || settingsView !== view) return;
     }
     settingsView = null;
+    view.stopMediaPolling();
     el("#davPassword").value = el("#tmdbToken").value = el("#recPaste").value = "";
     restoreOverlayFocus();
     setModalState("#settingsModal", false);
@@ -624,6 +627,7 @@
     const values = () => Object.fromEntries(fields.map(([, id, key]) => [key, el(`#${id}`).value]));
     let saved = values(), pending, active;
     const opened = new Set();
+    let stopUpscalePolling = null;
     const changes = current => fields.filter(([, , key]) => current[key] !== (pending || saved)[key]);
     const hasPaste = () => !!el("#recPaste").value?.trim();
     function unsaved() {
@@ -669,7 +673,8 @@
       if (key === "backup" && (!opened.has(key) || panelFor(key).dataset.refresh)) backupManager.loadBackups();
       if (key === "about" && !opened.has(key)) bindProjectUpdate();
       if (key === "about" && !opened.has(key) && window.PEA_DESKTOP) bindDesktopControls();
-      if (key === "media" && !opened.has(key)) bindUpscaleControls();
+      if (key === "media" && !stopUpscalePolling) stopUpscalePolling = bindUpscaleControls();
+      if (key !== "media" && stopUpscalePolling) { stopUpscalePolling(); stopUpscalePolling = null; }
       opened.add(key);
       update();
     }
@@ -686,7 +691,7 @@
         tabFor(key).focus();
       };
     });
-    const view = {select, update, unsaved};
+    const view = {select, update, unsaved, stopMediaPolling: () => { if (stopUpscalePolling) stopUpscalePolling(); stopUpscalePolling = null; }};
     save.onclick = async () => {
       if (pending || save.disabled || save.hidden) return;
       const current = values(), changed = changes(current), body = {};

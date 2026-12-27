@@ -413,12 +413,12 @@ test('设置只显示当前面板，键盘可切换，代理、备份、更新�
     expectPanel(key);
   }
   await flushUI();
-  assert.deepEqual(calls, ['/api/proxy/check', '/api/backups', '/api/update/status']);
+  assert.deepEqual(calls, ['/api/proxy/check', '/api/backups', '/api/upscale/status', '/api/upscale/catalog', '/api/update/status']);
   settingsTab(a,'network').onclick();
   a.el('#sourcePanel').open = true;
   a.el('#sourcePanel').ontoggle();
   await flushUI();
-  assert.deepEqual(calls.slice(3).sort(), ['/api/sources/config', '/api/sources/health']);
+  assert.deepEqual(calls.slice(5).sort(), ['/api/sources/config', '/api/sources/health']);
 });
 
 test('分区保留常规草稿，双击只提交变化字段，保存不丢独立配置和粘贴内容', async () => {
