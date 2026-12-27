@@ -50,7 +50,7 @@ class TestUpscale(core.ServerCase):
         self.assertEqual(result["groups"][2]["eligible"]["1440"], 1)
         self.assertEqual(result["excluded"], {"文件缺失": 1, "外链": 1})
         status, _ = core.http_json("POST", "/api/upscale/start", {})
-        self.assertEqual(status, 403)
+        self.assertEqual(status, 400)
 
     def test_rotation_and_animation_metadata(self):
         # One real GIF frame, then two frames with the same palette.

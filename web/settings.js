@@ -524,7 +524,7 @@
       if (!discard || settingsView !== view) return;
     }
     settingsView = null;
-    el("#tmdbToken").value = el("#recPaste").value = "";
+    el("#davPassword").value = el("#tmdbToken").value = el("#recPaste").value = "";
     restoreOverlayFocus();
     setModalState("#settingsModal", false);
   }
@@ -540,6 +540,7 @@
       const drafts = [];
       if (changes(values()).length) drafts.push("常规设置");
       if (sourcesDirty()) drafts.push("TMDB 配置");
+      if (backupManager.exchange.dirty()) drafts.push("坚果云同步设置");
       if (hasPaste()) drafts.push("粘贴的旧记录");
       return drafts;
     }
@@ -549,7 +550,8 @@
       for (const [key, title] of groups) {
         const standard = changed.some(([group]) => group === key);
         if (standard) titles.push(title);
-        const dirty = standard || (key === "network" && sourcesDirty()) || (key === "backup" && hasPaste());
+        const dirty = standard || (key === "network" && sourcesDirty()) ||
+          (key === "backup" && (hasPaste() || backupManager.exchange.dirty()));
         const tab = tabFor(key);
         tab.dataset.dirty = String(dirty);
         tab.setAttribute("aria-label", dirty ? `${title}，未保存` : title);
@@ -560,6 +562,7 @@
       if (active !== "backup" && el("#importStatus").textContent) hints.push("备份导入中 · 前往数据与备份查看");
       if (titles.length) hints.push(`待保存：${titles.join("、")}`);
       if (sourcesDirty()) hints.push("TMDB 配置需单独保存");
+      if (backupManager.exchange.dirty()) hints.push("坚果云同步设置需单独保存");
       if (hasPaste()) hints.push("旧记录尚未导入");
       notice.textContent = hints.join(" · ");
       notice.hidden = !hints.length;

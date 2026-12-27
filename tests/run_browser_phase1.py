@@ -81,6 +81,25 @@ with tempfile.TemporaryDirectory(prefix='grdag-phase1-ui-') as temporary, isolat
         server.douban_search = fast
         server.bangumi_search = slow
     server.load_library()
+    if os.environ.get('PEA_EXCHANGE_FIXTURE') == '1':
+        from archive_core import jianguoyun
+        import hashlib
+        import json
+        from unittest.mock import Mock
+
+        # 仅此隔离进程内替换 DAV 传输，保留真实配置、导入和回执逻辑。
+        jianguoyun.Client._request = Mock(side_effect=AssertionError('禁止真实 WebDAV 请求'))
+        raw = json.dumps(dict(protocolVersion=2, type='operation_bundle', baseRevision=server.library_revision(),
+                              operations=[dict(op='create_work', work=dict(category='book', title='交换样书'),
+                                               clientWorkKey='cw_book'),
+                                          dict(op='append_experience', targetClientWorkKey='cw_book',
+                                               date='2026-01-03', status='active', content='开卷'),
+                                          dict(op='set_rating', targetClientWorkKey='cw_book', score=8.5)])).encode()
+        name = 'operation_bundle_20261223_120000_000001_' + hashlib.sha256(raw).hexdigest()[:12] + '.json'
+        jianguoyun.Client.ensure = Mock()
+        jianguoyun.Client.list_bundles = Mock(return_value=[name])
+        jianguoyun.Client.download = Mock(return_value=raw)
+        jianguoyun.Client.upload = Mock()
     httpd = server.ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
     print('http://127.0.0.1:'+str(httpd.server_port)+'/static/phase1-browser.html', flush=True)
     serve(httpd)

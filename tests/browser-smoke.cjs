@@ -14,6 +14,7 @@ async function runFixture(browser, name, check) {
     windowsHide: true, stdio: ['pipe', 'pipe', 'inherit'],
     env: { ...process.env, PEA_BROWSER_AUTOMATED: '1', PEA_SEARCH_FIXTURE: check === checkSearch ? '1' : '',
       PEA_TMDB_READ_TOKEN: '', PEA_PROVIDER_CONFIG_DIR: path.join(os.tmpdir(), 'config'),
+      PEA_EXCHANGE_FIXTURE: check === checkExchange ? '1' : '',
       PEA_SOURCE_FIXTURE: sources.includes(check) ? check.name : '' },
   });
   const exited = once(child, 'close');
@@ -1203,6 +1204,62 @@ async function checkWorkUI(page, url) {
   console.log('PASS：录入步骤、输入法、手填带词、粘贴和可选区、编辑草稿及窄屏 150%');
 }
 
+async function checkExchange(page, url) {
+  const origin = new URL(url).origin;
+  const read = async () => (await page.request.get(origin + '/api/bootstrap')).json();
+  await page.goto(origin);
+  await page.click('#menuBtn');
+  await settingsTab(page, 'backup');
+  await page.click('#davSync');
+  await page.waitForSelector('#davUrl:visible');
+  assert.equal(await page.inputValue('#davFolder'), 'PEA-Exchange');
+  await page.fill('#davUrl', 'https://dav.invalid/dav/');
+  await page.fill('#davAccount', 'test@example.invalid');
+  await page.fill('#davPassword', 'fixture-only');
+  await page.click('#davTest');
+  await page.locator('#davConfigStatus').getByText('连接成功').waitFor();
+  await page.click('#davSave');
+  await page.waitForFunction(() => document.querySelector('#davPassword').value === '');
+  await page.reload();
+  await page.waitForSelector('#menuBtn.muse-pending');
+  assert.equal((await read()).works.length, 0);
+  await page.click('#menuBtn');
+  await settingsTab(page, 'backup');
+  await page.click('#davSync');
+  await page.waitForSelector('#confirmModal.show');
+  const message = await page.textContent('#confirmMessage');
+  for (const text of ['cw_book', '交换样书', '开卷', '8.5']) assert.ok(message.includes(text));
+  await page.click('#confirmCancel');
+  assert.equal((await read()).works.length, 0);
+  await page.click('#davSync');
+  await page.click('#confirmOk');
+  await page.waitForSelector('#museResult:visible');
+  const work = (await read()).works[0];
+  assert.deepEqual([work.title, work.experiences[0].content, work.rating], ['交换样书','开卷',8.5]);
+  await page.click('#davSync');
+  await page.locator('#davStatus').getByText(/已处理/).waitFor();
+  assert.equal(await page.isVisible('#confirmModal'), false);
+  await page.click('#coverSync');
+  await page.locator('#coverPackStatus').getByText(/跳过 1 部/).waitFor();
+  const download = page.waitForEvent('download');
+  await page.click('#coverExport');
+  assert.match((await download).suggestedFilename(), /^cover_pack_\d+_\d+_\d+\.zip$/);
+  const old = {protocolVersion:1, type:'operation_bundle', baseRevision:(await read()).revision,
+    operations:[{op:'set_rating', targetWorkId:work.id, score:9}]};
+  const file = {name:'v1.json', mimeType:'application/json', buffer:Buffer.from('\ufeff' + JSON.stringify(old) + '\r\n')};
+  await page.setInputFiles('#museFile', file);
+  await page.click('#confirmOk');
+  await page.waitForFunction(() => !document.querySelector('#museFile').disabled);
+  assert.equal((await read()).works[0].rating, 9);
+  await page.setInputFiles('#museFile', file);
+  await page.locator('#toast').getByText(/此操作包已处理/).waitFor();
+  const receipt = page.waitForEvent('download');
+  await page.click('#museResult');
+  const hash = require('node:crypto').createHash('sha256').update(file.buffer).digest('hex').slice(0,12);
+  assert.equal((await receipt).suggestedFilename(), 'operation_result_' + hash + '.json');
+  console.log('PASS：模拟坚果云设置、启动提示、取消、整包确认、封面包、v1 文件与原始字节去重');
+}
+
 async function checkBackup(page, url) {
   const origin = new URL(url).origin;
   const create = title => page.request.post(origin + '/api/works', {data:{title, category:'book'}});
@@ -1386,6 +1443,7 @@ async function main() {
       'settings-ui': ['phase1', checkSettingsUI],
       'work-ui': ['phase1', checkWorkUI],
       backup: ['phase1', checkBackup],
+      exchange: ['phase1', checkExchange],
     };
     const selected = process.argv.length > 2 ? process.argv.slice(2) : Object.keys(suites);
     const results = await Promise.allSettled(selected.map(name => runFixture(browser, ...suites[name])));

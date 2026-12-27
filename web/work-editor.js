@@ -460,6 +460,8 @@ function renderForm() {
           <div>封面来源：${esc(isEdit ? ArchiveV2.immersive.fieldSource(d, "cover") : (d.source?.label || d.source?.name || "手动"))}</div>
           <div>${d.cover ? "已有本地封面，保存时保留" : (d.coverUrl ? "保存时会尝试下载到本地" : "没有封面，卡片会显示分类占位图")}</div>
           <input id="coverUrlInput" class="reason" aria-label="替换封面的图片链接" placeholder="粘贴图片链接替换封面" value="">
+          <label class="btn btn-sm cover-file-choice">选择本地图片<input id="coverFile" type="file" accept="image/png,image/jpeg,image/webp,image/gif" hidden></label>
+          <p id="coverReplaceNote" class="muted-note">选择后先预览；保存时替换，旧封面文件会保留，可用撤销恢复。</p>
         </div>
       </div>
       <div class="form-grid">
@@ -571,6 +573,34 @@ function renderForm() {
     d.immersiveBackgroundUrls = urls;
     a.formDirty = true;
   });
+  const coverFile = el("#coverFile");
+  if (coverFile) coverFile.onchange = async () => {
+    const file = coverFile.files?.[0];
+    coverFile.value = "";
+    if (!file) return;
+    const note = el("#coverReplaceNote");
+    if (note) note.textContent = "正在上传并生成替换预览…";
+    try {
+      const response = await fetch("/api/covers/local", {method: "POST", headers: {"Content-Type": file.type || "application/octet-stream"}, body: file});
+      const result = await response.json();
+      if (!response.ok || !result.ok || !result.image?.url) throw Error(result.error || "封面上传失败");
+      d.cover = result.image.url;
+      d.coverUrl = "";
+      const input = el("#coverUrlInput");
+      if (input) input.value = result.image.url;
+      const image = el("#cpImg");
+      if (image) { image.src = result.image.url; image.style.display = ""; }
+      else {
+        const box = el(".cp-box");
+        if (box) box.innerHTML = '<img id="cpImg" src="' + esc(result.image.url) + '" alt="封面替换预览">';
+      }
+      a.formDirty = true;
+      if (note) note.textContent = "替换预览已就绪；点击保存后生效，旧封面文件保留，可撤销。";
+    } catch (error) {
+      if (note) note.textContent = error.message || "封面上传失败";
+      toast(note?.textContent || "封面上传失败", true);
+    }
+  };
   el("#saveWork").onclick = saveWork;
   if (isEdit) bindWorkSource(a, true);
   else el("#workMedia").ontoggle = event => {

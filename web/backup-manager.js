@@ -20,6 +20,7 @@
       <button class="btn" id="museResult" hidden>下载结果 JSON</button>
     </div>
     <div class="tip" id="museStatus" role="status" hidden></div>
+    ${ArchiveV2.exchange.html}
     <div class="settings-caption"><h4>导入旧记录</h4></div>
     <div class="tip">支持 CSV 和 JSON。标题与分类相同的行合并为一部作品。经历按日期、内容和状态去重，日期可留空。完整表头见 CSV 模板。</div>
     <div class="media-cleanup-actions">
@@ -227,7 +228,8 @@
       }
     }
 
-    let museBusy = false, lastResult = null;
+    let museBusy = false, lastResult = null, lastDigest = '';
+    const exchange = ArchiveV2.exchange.create({api, el, toast, importBundle});
     function renderResult() {
       const button = el("#museResult"), status = el("#museStatus");
       if (!button || !status) return;
@@ -237,7 +239,7 @@
       status.textContent = `上次确认：新增 ${created} · 更新 ${updated} · 跳过 ${skipped} · 失败 ${failed}`;
       const covers = lastResult.coverSummary;
       if (covers && Object.values(covers).some(Boolean)) {
-        status.textContent += `。封面：新建 ${covers.created} · 补齐 ${covers.filled} · 跳过 ${covers.skipped} · 失败 ${covers.failed}`;
+        status.textContent += `。封面：替换 ${covers.replaced || 0} · 新建 ${covers.created} · 补齐 ${covers.filled} · 跳过 ${covers.skipped} · 失败 ${covers.failed}`;
         const errors = lastResult.items.filter(i => i.coverStatus === "failed");
         for (const item of errors.slice(0, 3)) status.textContent += `；#${item.index} ${item.title}：${item.coverReason}`;
         if (errors.length > 3) status.textContent += "；完整原因见结果 JSON";
@@ -245,7 +247,7 @@
       button.onclick = () => {
         const link = document.createElement("a");
         link.href = URL.createObjectURL(new Blob([JSON.stringify(lastResult, null, 2)], {type:"application/json"}));
-        link.download = `operation_result_${Date.now()}.json`;
+        link.download = `operation_result_${lastDigest.slice(0, 12)}.json`;
         link.click();
         setTimeout(() => URL.revokeObjectURL(link.href), 1000);
       };
@@ -254,59 +256,101 @@
     function museSummary(p) {
       const groups = {created:"新增", updated:"更新", duplicate:"重复", matched:"匹配", conflict:"冲突", failed:"失败"};
       const lines = [p.sourceRevision !== p.baseRevision ? "已按当前版本重新预览。" : "版本一致。",
-        "保存新增和更新；仅为唯一匹配且无封面的作品补图。冲突请另行核对。"];
+        "保存新增和更新；封面替换和系列更新会在确认后下载并写入。冲突请另行核对。"];
       for (const [state, label] of Object.entries(groups)) {
         const items = p.items.filter(i => i.state === state);
         lines.push(`\n${label}（${items.length}）`);
         for (const i of items) {
-          const detail = i.score != null ? ` ${i.previous ?? "未评"} → ${i.score}` :
+          const detail = i.op === "replace_cover" ? ` 旧图 ${i.previousCoverUrl || "本地封面"} → 新图 ${i.coverUrl || ""}` :
+            i.op === "update_series" ? ` ${i.previousDescription || "（无介绍）"} → ${i.description || ""}` :
+            i.score != null ? ` ${i.previous ?? "未评"} → ${i.score}` :
             i.date ? ` ${i.date} · ${i.status} · ${i.content}` :
             i.category ? ` ${i.category} ${i.year} ${i.refs.map(r => [r.provider,r.kind,r.id].join("/")).join("、")} ${i.seriesLinks.map(l => l.id).join("、")}` : "";
-          lines.push(`#${i.index} ${i.title || i.targetWorkId || i.op}${detail}：${i.reason}`);
+          const key = i.clientWorkKey || i.targetClientWorkKey;
+          const target = key ? ' · ' + key + (i.targetWorkId ? ' → ' + i.targetWorkId : '') : '';
+          if (i.op === "replace_cover") lines.push("将替换现有封面：旧图 " + (i.previousCoverUrl || "本地封面") + " → 新图 " + (i.coverUrl || "待下载"));
+          if (i.op === "update_series" && i.coverUrl) lines.push("系列封面：旧图 " + (i.previousCoverUrl || "无") + " → 新图 " + i.coverUrl);
+          lines.push(`#${i.index} ${i.title || i.targetWorkId || i.op}${target}${detail}：${i.reason}`);
           if (i.coverReason) lines.push(`封面：${i.coverReason}${i.coverUrl ? "\n" + i.coverUrl : ""}`);
         }
       }
       return lines.join("\n");
     }
 
+    function musePreviewHTML(p) {
+      const comparisons = p.items.filter(i => (i.op === "replace_cover" || i.op === "update_series") && i.coverUrl);
+      const compare = comparisons.map(i => `<div class="muse-cover-compare"><div><span>旧封面</span>${i.previousCoverUrl ? `<img src="${esc(i.previousCoverUrl)}" alt="旧封面" onerror="this.hidden=true">` : "<em>无</em>"}</div><strong>→</strong><div><span>新封面</span><img src="${esc(i.coverUrl)}" alt="新封面" onerror="this.hidden=true"></div></div>`).join("");
+      return compare + `<pre class="muse-preview-text">${esc(museSummary(p))}</pre>`;
+    }
+
     async function importMuse(event) {
       const input = event.target, file = input.files[0];
-      input.value = "";
+      input.value = '';
       if (!file || museBusy) return;
-      if (file.size > 2000000) return toast("操作包不能超过 2 MB", true);
-      museBusy = input.disabled = true;
-      const current = () => input === el("#settingsModal.show #museFile") && !input.closest('[data-settings-panel]')?.hidden;
+      if (file.size > 2000000) return toast('操作包不能超过 2 MB', true);
       try {
-        const bundle = JSON.parse((await file.text()).replace(/^\uFEFF/, ""));
-        const post = (action, body) => api(`/api/assistant/${action}`, {method:"POST", body});
-        let p = await post("preview", {bundle});
+        // 保留 BOM、换行和空白，使文件和 WebDAV 使用完全相同的 SHA-256。
+        const decoder = new TextDecoder('utf-8', {fatal:true, ignoreBOM:true});
+        const fileText = decoder.decode(await file.arrayBuffer());
+        await importBundle(input, {fileText});
+      } catch {
+        toast('操作包读取失败，请选择 UTF-8 JSON 文件', true);
+      }
+    }
+
+    async function importBundle(control, source) {
+      if (museBusy) return toast('已有操作包正在预览或导入', true);
+      const current = () => control === el('#settingsModal.show #' + control.id) &&
+        !control.closest('[data-settings-panel]')?.hidden && !el('#confirmModal').classList.contains('show');
+      if (!current()) return;
+      museBusy = el('#museFile').disabled = true;
+      const post = (action, body) => api('/api/assistant/' + action, {method:'POST', body});
+      const preview = body => source.name ? api('/api/exchange/preview', {method:'POST', body}) : post('preview', body);
+      try {
+        let p = await preview(source);
         if (!current()) return;
         if (!p.ok && p.currentRevision) {
-          if (!await confirmDialog({title:"需要重新预览", message:p.error, confirmText:"按当前版本重新预览"}) || !current()) return;
-          p = await post("preview", {bundle, repreviewRevision:p.currentRevision});
+          if (!await confirmDialog({title:'需要重新预览', message:p.error, confirmText:'按当前版本重新预览'}) || !current()) return;
+          p = await preview({...source, repreviewRevision:p.currentRevision});
         }
-        if (!p.ok) return toast(p.error || "无法预览操作包", true);
+        if (!p.ok) return toast(p.error || '无法预览操作包', true);
+        if (p.alreadyProcessed) {
+          lastResult = p.receipt;
+          lastDigest = p.sha256;
+          renderResult();
+          exchange.delivered(null, source.name);
+          return toast('此操作包已处理，可下载原回执');
+        }
         const body = {previewId:p.previewId, baseRevision:p.baseRevision};
-        if (!current() || !await confirmDialog({title:"Muse · 导入预览", message:museSummary(p),
-            confirmText:p.changed ? "确认导入" : "确认并生成报告"}) || !current()) {
-          await post("cancel", body);
+        const confirmation = confirmDialog({title:'Muse · 导入预览', message:museSummary(p),
+            confirmText:p.changed ? '确认导入' : '确认并生成报告'});
+        const confirmMessage = el("#confirmMessage");
+        if (confirmMessage && p.items.some(i => (i.op === "replace_cover" || i.op === "update_series") && i.coverUrl)) {
+          confirmMessage.innerHTML = musePreviewHTML(p);
+        }
+        if (!await confirmation || !current()) {
+          await post('cancel', body);
           return;
         }
-        const result = await post("apply", body);
-        if (!result.ok) return toast(result.error || "请重新预览", true);
+        const {exchange:delivery, ...result} = await post('apply', body);
+        if (!result.ok) return toast(result.error || '请重新预览', true);
         lastResult = result;
+        lastDigest = p.sha256;
         renderResult();
-        toast(result.coverSummary?.failed ? "档案已处理，部分封面失败，请查看结果" : "结果已生成，可下载 JSON");
-      } catch (error) {
-        toast(error instanceof SyntaxError ? "操作包不是有效 JSON" : "操作未完成，请刷新核对档案", true);
+        exchange.delivered(delivery, source.name);
+        if (delivery?.errors.length) return toast('本地已处理 · ' + delivery.errors.join(' · '), true);
+        toast(result.coverSummary?.failed ? '档案已处理，部分封面失败，请查看结果' : '结果已生成，可下载 JSON');
+      } catch {
+        toast('操作未完成，请刷新核对档案', true);
       } finally {
         museBusy = false;
-        const active = el("#museFile");
+        const active = el('#museFile');
         if (active) active.disabled = false;
       }
     }
 
     function bindSettings() {
+      exchange.bind();
       renderResult();
       el("#museFile").disabled = museBusy;
       el("#museFile").onchange = importMuse;
@@ -371,7 +415,7 @@
       el("#backupRetry").onclick = loadBackups;
     }
 
-    return { settingsHTML, clearHTML, bindSettings, showCorrupt, uploadBackup, syncBackups, loadBackups };
+    return { settingsHTML, clearHTML, bindSettings, showCorrupt, uploadBackup, syncBackups, loadBackups, exchange };
   }
 
   globalThis.ArchiveV2 = Object.assign(globalThis.ArchiveV2 || {}, { backupManager: { create } });

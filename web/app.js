@@ -268,6 +268,8 @@ async function boot() {
   setAppView("home", false);
   if (S.dataState === "corrupt") { backupManager.showCorrupt(data); return; }
   bindGlobal();
+  if (data.exchangeIssue) toast(data.exchangeIssue, true);
+  backupManager.exchange.startup();
 }
 
 function refreshAudioCatalog() {
@@ -1117,7 +1119,7 @@ function renderSeriesDrawer() {
         <div class="form-item"><label>原名</label><input id="sOrig" value="${esc(s.originalTitle || "")}"></div>
         <div class="form-item"><label>系列类型</label><select id="sKind">${Object.entries(S.seriesKinds).map(([k, v]) => `<option value="${k}" ${s.kind === k ? "selected" : ""}>${esc(v)}</option>`).join("")}</select></div>
         <div class="form-item"><label>标签（逗号分隔）</label><input id="sTags" value="${esc((s.tags || []).join("，"))}"></div>
-        <div class="form-item full"><label>代表图 URL（可留空，自动用成员封面）</label><input id="sCover" value="" placeholder="粘贴主视觉 / Logo 图片 URL"></div>
+        <div class="form-item full"><label>代表图 URL（可留空，自动用成员封面）</label><input id="sCover" value="${esc(s.coverUrl || "")}" placeholder="粘贴主视觉 / Logo 图片 URL"><label class="btn btn-sm cover-file-choice">选择本地图片<input id="sCoverFile" type="file" accept="image/png,image/jpeg,image/webp,image/gif" hidden></label><p id="sCoverNote" class="muted-note">保存前可先选择并预览；旧系列封面会保留。</p></div>
         ${ArchiveV2.backgroundEditor.form(s, 'sBackgrounds', '系列沉浸背景图片')}
         ${ArchiveV2.bgmEditor.form(s, 'seriesBgm')}
         <div class="form-item full"><label>系列简介</label><textarea id="sSummary" style="min-height:90px">${esc(s.summary || "")}</textarea></div>
@@ -1132,6 +1134,24 @@ function renderSeriesDrawer() {
 
   ArchiveV2.bgmEditor.stop(body);
   body.innerHTML = html.join("");
+  const seriesCoverFile = el("#sCoverFile");
+  if (seriesCoverFile) seriesCoverFile.onchange = async () => {
+    const file = seriesCoverFile.files?.[0];
+    seriesCoverFile.value = "";
+    if (!file) return;
+    const note = el("#sCoverNote");
+    if (note) note.textContent = "正在上传系列封面预览…";
+    try {
+      const response = await fetch("/api/covers/local", {method: "POST", headers: {"Content-Type": file.type || "application/octet-stream"}, body: file});
+      const result = await response.json();
+      if (!response.ok || !result.ok || !result.image?.url) throw Error(result.error || "封面上传失败");
+      el("#sCover").value = result.image.url;
+      if (note) note.textContent = "系列封面替换预览已就绪；点击保存后生效。";
+    } catch (error) {
+      if (note) note.textContent = error.message || "封面上传失败";
+      toast(note?.textContent || "封面上传失败", true);
+    }
+  };
   ArchiveV2.bgmEditor.bind(body, 'seriesBgm', toast);
   ArchiveV2.backgroundEditor.bind(body, 'sBackgrounds', toast);
 

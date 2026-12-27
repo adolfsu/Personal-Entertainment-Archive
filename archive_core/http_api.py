@@ -1,9 +1,12 @@
 """HTTP 协议、静态资源、媒体响应和路由。业务操作由服务入口的 Handler 实现。"""
 import json
+import hmac
 import logging
 import mimetypes
 import os
 import re
+import secrets
+import threading
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
@@ -11,6 +14,34 @@ from urllib.parse import parse_qs, unquote, urlparse
 import update_release
 from .provenance import Conflict
 from .storage import LibraryCorrupt
+
+
+MAX_JSON_BODY = 2 * 1024 * 1024
+MAX_OPERATION_BUNDLE_BODY = 2 * 1024 * 1024
+
+
+class RequestBodyError(ValueError):
+    """请求体格式或传输错误。"""
+
+
+class RequestBodyTooLarge(RequestBodyError):
+    """请求体超过接口上限。"""
+
+
+_CSRF_INIT_LOCK = threading.Lock()
+
+
+def _csrf_state(server):
+    """为标准库测试服务器和生产服务器惰性创建独立的一次性 token 状态。"""
+    lock = getattr(server, "_pea_csrf_lock", None)
+    if lock is None:
+        # 服务器对象只在启动时初始化一次；全局锁只保护首次属性创建。
+        with _CSRF_INIT_LOCK:
+            lock = getattr(server, "_pea_csrf_lock", None)
+            if lock is None:
+                server._pea_csrf_lock = lock = threading.Lock()
+                server._pea_csrf_token = secrets.token_urlsafe(32)
+    return lock
 
 
 class ArchiveRequestHandler(BaseHTTPRequestHandler):
@@ -35,6 +66,9 @@ class ArchiveRequestHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        next_token = getattr(self, "_pea_next_csrf", "")
+        if next_token:
+            self.send_header("X-PEA-CSRF", next_token)
         if extra_headers:
             for k, v in extra_headers.items():
                 self.send_header(k, v)
@@ -49,15 +83,72 @@ class ArchiveRequestHandler(BaseHTTPRequestHandler):
     def send_json(self, obj, code=200):
         self._send(code, json.dumps(obj, ensure_ascii=False))
 
-    def read_body(self):
-        n = int(self.headers.get("Content-Length") or 0)
+    def csrf_token(self):
+        lock = _csrf_state(self.server)
+        with lock:
+            return self.server._pea_csrf_token
+
+    def require_local_origin(self, *, content_types=("application/json",), allow_empty=False):
+        """所有写请求必须同源；无 Origin 的自动化调用必须使用一次性 token。"""
+        expected = f"http://127.0.0.1:{self.server.server_address[1]}"
+        origin = self.headers.get("Origin")
+        host = self.headers.get("Host")
+        if host != expected[7:]:
+            self.close_connection = True
+            self.send_json({"ok": False, "error": "请从本机控制台或设置页发起操作"}, 403)
+            return False
+        if origin is not None:
+            if origin != expected:
+                self.close_connection = True
+                self.send_json({"ok": False, "error": "请从本机控制台或设置页发起操作"}, 403)
+                return False
+        else:
+            provided = self.headers.get("X-PEA-CSRF", "")
+            lock = _csrf_state(self.server)
+            with lock:
+                current = getattr(self.server, "_pea_csrf_token", "")
+                if not provided or not hmac.compare_digest(provided, current):
+                    self.close_connection = True
+                    self.send_json({"ok": False, "error": "缺少或失效的本机操作令牌"}, 403)
+                    return False
+                self.server._pea_csrf_token = secrets.token_urlsafe(32)
+                self._pea_next_csrf = self.server._pea_csrf_token
+        if not allow_empty:
+            actual = self.headers.get_content_type()
+            if actual not in content_types:
+                self.send_json({"ok": False, "error": "请求内容类型不受支持"}, 415)
+                return False
+        return True
+
+    def request_length(self, limit, *, allow_empty=False):
+        if self.headers.get("Transfer-Encoding"):
+            raise RequestBodyError("不支持分块传输请求")
+        raw = self.headers.get("Content-Length")
+        try:
+            n = int(raw or 0)
+        except (TypeError, ValueError):
+            raise RequestBodyError("Content-Length 无效") from None
+        if n < 0:
+            raise RequestBodyError("Content-Length 无效")
+        if n == 0 and not allow_empty:
+            raise RequestBodyError("请求体为空")
+        if n > limit:
+            self.close_connection = True
+            raise RequestBodyTooLarge("请求体超过大小限制")
+        return n
+
+    def read_body(self, limit=MAX_JSON_BODY):
+        n = self.request_length(limit, allow_empty=True)
         if n <= 0:
             return {}
         raw = self.rfile.read(n)
+        if len(raw) != n:
+            self.close_connection = True
+            raise RequestBodyError("请求体读取不完整")
         try:
             return json.loads(raw.decode("utf-8"))
-        except Exception:
-            return {}
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise RequestBodyError("请求体不是合法 JSON") from None
 
     def serve_file(self, path):
         if not os.path.exists(path):
@@ -205,6 +296,10 @@ class ArchiveRequestHandler(BaseHTTPRequestHandler):
                 return self.handle_bootstrap()
             if p == "/api/assistant/mirror":
                 return self.handle_mirror()
+            if p == "/api/exchange/config":
+                return self.handle_exchange("status", {})
+            if p == "/api/assistant/covers":
+                return self.handle_cover_pack()
             if p == "/api/export":
                 return self.handle_export(bool(qs.get("covers", ["0"])[0] in ("1", "true")))
             if p == "/api/template.csv":
@@ -220,7 +315,7 @@ class ArchiveRequestHandler(BaseHTTPRequestHandler):
                             "error": f"主档案损坏，已停止写入以保护原文件：{e.reason}"}, 409)
         except Exception as e:
             self.log_event("http", "GET " + p, "fail", f"{type(e).__name__}: {e}", logging.ERROR, exc=True)
-            self.send_json({"ok": False, "error": f"{type(e).__name__}: {e}"}, 500)
+            self.send_json({"ok": False, "error": "本地服务暂时失败，请查看日志"}, 500)
 
     def do_POST(self):
         u = urlparse(self.path)
@@ -230,16 +325,30 @@ class ArchiveRequestHandler(BaseHTTPRequestHandler):
             if coordinator and (coordinator.ready or coordinator.stopping):
                 self.close_connection = True
                 return self.send_json({"ok": False, "error": "服务正在关闭，请稍后重试"}, 503)
-            if p.startswith("/api/upscale/") or p in (
-                    "/api/update/install", "/api/sources/tmdb/config", "/api/sources/tmdb/test",
-                    "/api/sources/health/reset"):
-                origin = f"http://127.0.0.1:{self.server.server_address[1]}"
-                if (self.headers.get("Origin") != origin or self.headers.get("Host") != origin[7:] or
-                        self.headers.get("Content-Type", "").split(";")[0] != "application/json"):
-                    return self.send_json({"ok": False, "error": "请从本机控制台或设置页发起操作"}, 403)
+            read_only_posts = {
+                "/api/search", "/api/search/all", "/api/resolve", "/api/link",
+                "/api/tmdb/preview", "/api/youshu/preview", "/api/web-import",
+                "/api/sources/preview", "/api/sources/douban-game/preview", "/api/proxy/check",
+            }
+            content_types = ("application/json",)
+            if p == "/api/audio":
+                content_types = ("audio/mpeg", "application/octet-stream")
+            elif p in ("/api/backgrounds/local", "/api/covers/local"):
+                content_types = ("application/octet-stream", "image/png", "image/jpeg", "image/webp", "image/gif")
+            elif p == "/api/import" and self.headers.get_content_type() == "application/zip":
+                content_types = ("application/zip",)
+            if p in read_only_posts:
+                if self.headers.get_content_type() not in content_types:
+                    self.close_connection = True
+                    return self.send_json({"ok": False, "error": "请求内容类型不受支持"}, 415)
+            elif not self.require_local_origin(content_types=content_types):
+                return
             if p == "/api/sources/health/reset":
                 self.read_body()
                 return self.handle_source_health(reset=True)
+            if p in ("/api/exchange/config", "/api/exchange/test", "/api/exchange/check",
+                     "/api/exchange/preview", "/api/exchange/covers"):
+                return self.handle_exchange(p.rsplit("/", 1)[1], self.read_body())
             if p in ("/api/sources/tmdb/config", "/api/sources/tmdb/test"):
                 return self.handle_source_config(p.rsplit("/", 1)[1], self.read_body())
             if p == "/api/sources/douban-game/preview":
@@ -272,7 +381,9 @@ class ArchiveRequestHandler(BaseHTTPRequestHandler):
                 return self.handle_import_zip(self.headers.get("X-Import-Mode", "merge"))
             if p == "/api/backgrounds/local":
                 return self.handle_local_background()
-            body = self.read_body()
+            if p == "/api/covers/local":
+                return self.handle_cover_upload()
+            body = self.read_body(MAX_OPERATION_BUNDLE_BODY if p == "/api/assistant/preview" else MAX_JSON_BODY)
             if p == "/api/backgrounds":
                 return self.handle_background(body)
             if p == "/api/search":
@@ -346,11 +457,15 @@ class ArchiveRequestHandler(BaseHTTPRequestHandler):
                             "error": f"主档案损坏，已停止写入以保护原文件：{e.reason}"}, 409)
         except Conflict as e:
             self.send_json({"ok": False, "error": str(e)}, 409)
+        except RequestBodyTooLarge as e:
+            self.send_json({"ok": False, "error": str(e)}, 413)
+        except RequestBodyError as e:
+            self.send_json({"ok": False, "error": str(e)}, 400)
         except ValueError as e:
             self.send_json({"ok": False, "error": str(e)}, 400)
         except Exception as e:
             self.log_event("http", "POST " + p, "fail", f"{type(e).__name__}: {e}", logging.ERROR, exc=True)
-            self.send_json({"ok": False, "error": f"{type(e).__name__}: {e}"}, 500)
+            self.send_json({"ok": False, "error": "本地服务暂时失败，请查看日志"}, 500)
 
     def do_PATCH(self):
         coordinator = getattr(self.server, "updater", None)
@@ -358,8 +473,10 @@ class ArchiveRequestHandler(BaseHTTPRequestHandler):
             self.close_connection = True
             return self.send_json({"ok": False, "error": "服务正在关闭，请稍后重试"}, 503)
         u = urlparse(self.path)
-        body = self.read_body()
         try:
+            if not self.require_local_origin(content_types=("application/json",)):
+                return
+            body = self.read_body()
             return self._patch(u, body)
         except LibraryCorrupt as e:
             self.log_event("http", "PATCH " + u.path, "corrupt", f"{e.reason} {e.detail}", logging.ERROR)
@@ -367,11 +484,15 @@ class ArchiveRequestHandler(BaseHTTPRequestHandler):
                             "error": f"主档案损坏，已停止写入以保护原文件：{e.reason}"}, 409)
         except Conflict as e:
             self.send_json({"ok": False, "error": str(e)}, 409)
+        except RequestBodyTooLarge as e:
+            self.send_json({"ok": False, "error": str(e)}, 413)
+        except RequestBodyError as e:
+            self.send_json({"ok": False, "error": str(e)}, 400)
         except ValueError as e:
             self.send_json({"ok": False, "error": str(e)}, 400)
         except Exception as e:
             self.log_event("http", "PATCH " + u.path, "fail", f"{type(e).__name__}: {e}", logging.ERROR, exc=True)
-            self.send_json({"ok": False, "error": f"{type(e).__name__}: {e}"}, 500)
+            self.send_json({"ok": False, "error": "本地服务暂时失败，请查看日志"}, 500)
 
     def do_DELETE(self):
         coordinator = getattr(self.server, "updater", None)
@@ -380,6 +501,8 @@ class ArchiveRequestHandler(BaseHTTPRequestHandler):
             return self.send_json({"ok": False, "error": "服务正在关闭，请稍后重试"}, 503)
         u = urlparse(self.path)
         try:
+            if not self.require_local_origin(content_types=("application/json",)):
+                return
             return self._delete(u)
         except LibraryCorrupt as e:
             self.log_event("http", "DELETE " + u.path, "corrupt", f"{e.reason} {e.detail}", logging.ERROR)
@@ -387,4 +510,4 @@ class ArchiveRequestHandler(BaseHTTPRequestHandler):
                             "error": f"主档案损坏，已停止写入以保护原文件：{e.reason}"}, 409)
         except Exception as e:
             self.log_event("http", "DELETE " + u.path, "fail", f"{type(e).__name__}: {e}", logging.ERROR, exc=True)
-            self.send_json({"ok": False, "error": f"{type(e).__name__}: {e}"}, 500)
+            self.send_json({"ok": False, "error": "本地服务暂时失败，请查看日志"}, 500)

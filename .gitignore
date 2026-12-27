@@ -27,5 +27,16 @@ Thumbs.db
 .pea-control/
 dist/
 
-# Local isolated Muse demo (never ship or commit)
-/.muse-test/
+# Archived handoff notes and isolated demo; the project source lives at the root.
+/PEA-Muse/
+
+# Local planning and historical handoff archives are kept outside the program source.
+/开发交付-*/
+/PEA-分类详情-*/
+/PEA_2.0_*.md
+/PEA_详情页改造规划.md
+/沉浸式大图分辨率清单.md
+/架构整理-*.md
+/开发交接-*.md
+/新对话提示词-*.txt
+/AGY-Swarm启动提示词-*.txt

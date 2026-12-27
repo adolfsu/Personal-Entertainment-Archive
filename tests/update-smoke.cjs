@@ -11,11 +11,14 @@ const versionOf = folder => fs.readFileSync(path.join(folder, "VERSION"), "utf8"
 const hasModules = folder => fs.existsSync(path.join(folder, "archive_core"));
 const coreModules = ["__init__.py", "schema.py", "storage.py", "backup.py", "catalog.py", "sources.py", "http_api.py"];
 const sourceModules = ["douban_game.py", "provenance.py", "provider_config.py", "source_health.py", "tmdb_api.py"];
+const exchangeModules = ["assistant_exchange.py", "bundle_ledger.py", "cover_pack.py", "exchange_sync.py", "jianguoyun.py"];
 
 function moduleFiles(folder) {
   // 旧模块版还没有数据源扩展；逐端核对清单，避免只测到新旧目录的共同子集。
   const expected = /^1\.22\.\d+$/.test(versionOf(folder)) ? coreModules : [...coreModules, ...sourceModules];
   const modules = path.join(folder, "archive_core");
+  if (folder === source) expected.push(...exchangeModules);
+  else if (fs.existsSync(path.join(modules, "assistant_exchange.py"))) expected.push("assistant_exchange.py");
   assert.ok(fs.lstatSync(modules).isDirectory(), "模块目录不能是链接");
   const files = fs.readdirSync(modules, {withFileTypes:true}).filter(entry => entry.name.endsWith(".py"));
   assert.ok(files.every(entry => entry.isFile()), "模块必须是普通文件");

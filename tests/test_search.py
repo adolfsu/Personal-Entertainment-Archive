@@ -105,7 +105,7 @@ class TestSearch(core.ServerCase):
 
             release.clear()
             req = urllib.request.Request(core.BASE_URL + '/api/search/all', data=json.dumps(filtered).encode(),
-                                         headers={'Content-Type': 'application/json', 'Accept': 'application/x-ndjson'})
+                                         headers={'Content-Type': 'application/json', 'Accept': 'application/x-ndjson', 'Origin': core.BASE_URL})
             frames = []
             try:
                 with urllib.request.urlopen(req, timeout=8) as response:
@@ -343,7 +343,7 @@ class TestSearch(core.ServerCase):
                 ('101', 'book', 'publisher', False), ('102', 'novel', 'novel', False),
                 ('103', 'book', 'unknown', True), ('104', 'book', 'conflict', True)])
             req = urllib.request.Request(core.BASE_URL + '/api/search/all', data=json.dumps(query).encode(),
-                                         headers={'Accept': 'application/x-ndjson', 'Content-Type': 'application/json'})
+                                         headers={'Accept': 'application/x-ndjson', 'Content-Type': 'application/json', 'Origin': core.BASE_URL})
             with urllib.request.urlopen(req, timeout=5) as response:
                 self.assertEqual(response.headers.get_content_type(), 'application/x-ndjson')
                 frames = [json.loads(line) for line in response if line.strip()]
@@ -473,7 +473,7 @@ class TestSearch(core.ServerCase):
             return None, 'auto:none'
 
         server.load_library()
-        req = urllib.request.Request(core.BASE_URL + '/api/search/all', headers={'Accept': 'application/x-ndjson'},
+        req = urllib.request.Request(core.BASE_URL + '/api/search/all', headers={'Accept': 'application/x-ndjson', 'Content-Type': 'application/json', 'Origin': core.BASE_URL},
                                      data=json.dumps({'keyword': 'search', 'categories': ['manga']}).encode())
         with mock.patch.dict(os.environ, GRDAG_SKIP_PROXY_DETECT=''), \
              mock.patch.object(server, 'detect_proxy', side_effect=detect), \

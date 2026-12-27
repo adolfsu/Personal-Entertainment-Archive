@@ -466,6 +466,10 @@ def apply_update(work):
 def build_package(base, out, schema):
     version = (base / "VERSION").read_text(encoding="utf-8-sig").strip()
     version_key(version)
+    index = (base / "web" / "index.html").read_text(encoding="utf-8-sig")
+    static_versions = re.findall(r"[?&]v=([0-9]+(?:\.[0-9]+){1,2})(?:[\"'&])", index)
+    if not static_versions or any(value != version for value in static_versions):
+        raise UpdateError("VERSION 与 web/index.html 静态资源版本参数不一致")
     manifest = {"format": FORMAT, "version": version, "archiveSchema": schema}
     out.mkdir(parents=True, exist_ok=True)
     package = out / PACKAGE

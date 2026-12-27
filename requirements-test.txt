@@ -1,0 +1,2 @@
+# Complete Python test suite, including optional cover-pack image processing.
+Pillow>=9.1

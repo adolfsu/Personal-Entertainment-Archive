@@ -26,13 +26,18 @@ class TestUpdateRelease(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.base = Path(temp.name)
         (self.base / "web").mkdir()
-        (self.base / "web/index.html").write_text("old", encoding="ascii")
+        (self.base / "web/index.html").write_text('<script src="/static/app.js?v=1.9.0"></script>', encoding="ascii")
         for name in ("server.py", "update_release.py", *updater.DOCS):
             (self.base / name).write_text("# old", encoding="ascii")
         (self.base / "VERSION").write_text("1.9.0\n", encoding="ascii")
         for name in ("data", "backups", "runtime"):
             (self.base / name).mkdir()
             (self.base / name / "keep").write_bytes(name.encode())
+
+    def test_build_rejects_static_resource_version_mismatch(self):
+        (self.base / "web/index.html").write_text('<script src="/static/app.js?v=1.8.9"></script>', encoding="ascii")
+        with self.assertRaisesRegex(updater.UpdateError, "静态资源版本参数不一致"):
+            updater.build_package(self.base, self.base / "dist", 2)
 
     def test_T14_preflight_actual_muse_program_and_preserve_data(self):
         # 仅生成临时验证包，在一次性假安装目录演练替换，不启动程序。
@@ -298,7 +303,7 @@ class TestUpdateRelease(unittest.TestCase):
             updater.apply_update(work)
         self.assertEqual(versions, [("1.10.0", ["schema.py"]), ("1.9.0", ["old.py"])])
         self.assertEqual(updater.update_state(work.parent)["phase"], "rolled-back")
-        self.assertEqual((self.base / "web/index.html").read_text(), "old")
+        self.assertEqual((self.base / "web/index.html").read_text(), '<script src="/static/app.js?v=1.9.0"></script>')
         self.assertEqual((modules / "old.py").read_bytes(), b"# old")
         self.assertEqual((new / "archive_core/schema.py").read_bytes(), b"# new")
         for name in ("data", "backups", "runtime"):

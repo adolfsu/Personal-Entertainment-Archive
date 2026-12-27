@@ -514,7 +514,7 @@
         <div class="im-scene" aria-hidden="true" data-background="default"></div><div class="im-shade" aria-hidden="true"></div>
         <header class="im-toolbar"><div class="im-toolbar-start"><button type="button" class="im-button im-return" data-im-action="close">${session.seriesId ? `← 返回系列<span class="im-return-name"> · ${esc(source)}</span>` : "← 返回作品库"}</button></div>
           <div class="im-location" aria-live="polite"><span>${esc(source)}</span><strong>${session.entities?.length ? `${entityIndex() + 1} <i>/</i> ${session.entities.length}` : `${index + 1} <i>/</i> ${session.ids.length}`}</strong></div>
-          <div class="im-toolbar-controls">${categorySupported ? '<button type="button" class="im-button im-category-toggle" data-im-action="category-archive" hidden>完整档案</button>' : ""}<button type="button" class="im-button im-edit" data-im-action="edit" aria-label="编辑作品" title="编辑作品">编辑</button>${viewControls()}</div></header>
+          <div class="im-toolbar-controls">${categorySupported ? '<button type="button" class="im-button im-category-toggle" data-im-action="category-archive" hidden>完整档案</button>' : ""}<button type="button" class="im-button im-edit" data-im-action="edit" aria-label="编辑作品" title="编辑作品">编辑</button><button type="button" class="im-button im-edit" data-im-action="replace-cover" aria-label="更换封面" title="更换封面">更换封面</button>${viewControls()}</div></header>
         ${categorySupported ? '<div class="im-category-detail" hidden></div>' : ""}
         <div class="im-scroll"><article class="im-card">${completeWorkContent(work, labels, getSeriesLinks(work))}</article></div>
         <button type="button" class="im-side-arrow im-side-prev" data-im-action="previous" ${previous ? "" : "disabled"} aria-label="前一个展示项目">‹</button><button type="button" class="im-side-arrow im-side-next" data-im-action="next" ${next ? "" : "disabled"} aria-label="下一个展示项目">›</button>
@@ -783,6 +783,15 @@
           const scroll = root.querySelector(".im-scroll")?.scrollTop || 0;
           session.editing = true; session.editScroll = scroll; root.hidden = true;
           openEdit(work, scroll);
+        }
+      }
+      else if (action === "replace-cover") {
+        const work = getWork(session?.currentId);
+        if (work) {
+          const scroll = root.querySelector(".im-scroll")?.scrollTop || 0;
+          session.editing = true; session.editScroll = scroll; root.hidden = true;
+          openEdit(work, scroll);
+          setTimeout(() => el("#workTab-visual")?.click(), 0);
         }
       }
       else if (action === "manage-series" && session?.page === "series") {

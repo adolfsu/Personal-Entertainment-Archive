@@ -1196,6 +1196,16 @@ html[data-mode="light"] .modal-box{
 .media-cleanup li{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:start;gap:8px;padding:5px 0;border-bottom:1px solid var(--lenso-separator);font-size:11px}
 .media-cleanup li>span{white-space:nowrap}
 .update-notes{max-height:150px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere}
+.sidebar-settings.muse-pending{position:relative}
+.sidebar-settings.muse-pending::after{content:"";position:absolute;right:3px;top:3px;width:8px;height:8px;background:var(--lenso-tint);border-radius:50%}
+#davQueue{min-width:0;max-width:100%;flex:1 1 220px;text-overflow:ellipsis}
+#davFields input{width:100%;min-width:0}
+#davStatus,#coverPackStatus{overflow-wrap:anywhere}
+.muse-cover-compare{display:flex;align-items:center;justify-content:center;gap:10px;margin:8px 0 12px;padding:8px;border:1px solid var(--lenso-separator);border-radius:10px;background:var(--lenso-background-secondary)}
+.muse-cover-compare>div{display:flex;flex-direction:column;align-items:center;gap:4px;min-width:88px;font-size:11px;color:var(--lenso-label-secondary)}
+.muse-cover-compare img{display:block;width:72px;height:100px;object-fit:contain;border-radius:5px;background:var(--lenso-background-tertiary)}
+.muse-cover-compare strong{font-size:18px;color:var(--lenso-label-secondary)}
+.muse-preview-text{margin:0;white-space:pre-wrap;font:inherit;max-height:240px;overflow:auto}
 .source-settings{margin:18px 0;padding:0 14px;border-radius:16px;background:var(--lenso-fill-quaternary);overflow-wrap:anywhere}
 .source-settings summary{cursor:pointer;font-size:13px;line-height:1.55;padding:10px 0}
 .source-settings>summary{font-weight:600;color:var(--lenso-label-primary);padding:14px 0}

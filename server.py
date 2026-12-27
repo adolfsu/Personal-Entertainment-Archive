@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 娱乐档案 · 本地服务端
-零第三方依赖，仅用 Python 标准库。默认端口 8777。
+核心服务使用 Python 标准库，封面包按需加载 Pillow。默认端口 8777。
 服务入口：配置和依赖装配、素材管理、资料导入及 HTTP 业务处理。
 """
 import base64
@@ -44,6 +44,7 @@ from urllib.request import Request, build_opener, ProxyHandler
 
 import update_release
 from archive_core.http_api import ArchiveRequestHandler
+from archive_core import cover_pack, exchange_sync
 from archive_core import assistant_exchange, backup, catalog, douban_game, provenance, source_health, sources, storage, tmdb_api
 from archive_core.sources import (
     _norm_title, _query_year, _valid_year, _bangumi_rank, _cinemeta_year, _cinemeta_list, _cinemeta_rank,
@@ -115,7 +116,9 @@ COVER_DIR = os.path.join(DATA_DIR, "covers")
 AUDIO_DIR = os.path.join(DATA_DIR, "audio")
 AUDIO_LIMIT = 30 * 1024 * 1024
 ZIP_CHUNK_SIZE = 1024 * 1024
+IMPORT_ZIP_LIMIT = 256 * 1024 * 1024
 BACKGROUND_IMAGE_LIMIT = 20 * 1024 * 1024
+EXTERNAL_RESPONSE_LIMIT = 16 * 1024 * 1024
 BACKUP_DIR = os.path.join(BASE_DIR, "backups")
 DAILY_BACKUP_DIR = os.path.join(BACKUP_DIR, "daily")          # 每日自动备份，只保留最近 15 天
 PRE_RESTORE_DIR = os.path.join(BACKUP_DIR, "pre-restore")     # 恢复/撤销前的安全快照，不参与自动清理
@@ -797,7 +800,10 @@ def http_get(url, headers=None, proxy=None, timeout=12, data=None, method=None):
         op = build_opener(ProxyHandler({}))
     t0 = time.time()
     with op.open(req, timeout=timeout) as resp:
-        return resp.status, resp.read(), resp.geturl(), round(time.time() - t0, 2)
+        body = resp.read(EXTERNAL_RESPONSE_LIMIT + 1)
+        if len(body) > EXTERNAL_RESPONSE_LIMIT:
+            raise ValueError("来源响应超过大小限制")
+        return resp.status, body, resp.geturl(), round(time.time() - t0, 2)
 
 
 def http_json(url, headers=None, proxy=None, timeout=12, data=None, method=None):
@@ -1054,6 +1060,58 @@ def _bounded_public_image(url, timeout, limit):
         raise ImageFailure('封面连接或传输失败') from None
 
 
+def _public_background_image(url, timeout, limit):
+    """下载用户提供的背景直链，只连接已验证的公网地址。"""
+    deadline = time.monotonic() + timeout
+    for hop in range(4):
+        try:
+            parts = provenance.cover_link(url)
+        except ValueError as exc:
+            raise ImageFailure(str(exc)) from None
+        conn = _public_connection(parts, deadline)
+        try:
+            path = (parts.path or "/") + ("?" + parts.query if parts.query else "")
+            origin = f"{parts.scheme}://{parts.netloc}/"
+            conn.request("GET", path, headers={"User-Agent": UA, "Host": parts.netloc,
+                                                "Accept": ", ".join(_IMAGE_MIME.values()),
+                                                "Referer": origin, "Connection": "close",
+                                                "Accept-Encoding": "identity"})
+            with conn.getresponse() as response:
+                if response.status in (301, 302, 303, 307, 308):
+                    target = response.getheader("Location")
+                    if not target or hop == 3:
+                        raise ImageFailure("图片重定向无效或超过 3 次")
+                    url = urljoin(url, target)
+                    continue
+                if response.status != 200:
+                    raise ImageFailure(f"图片服务器返回 HTTP {response.status}")
+                mime = (response.getheader("Content-Type") or "").split(";", 1)[0].strip().lower()
+                if mime not in _IMAGE_MIME.values():
+                    raise ImageFailure("响应不是支持的图片类型")
+                length = response.getheader("Content-Length")
+                if length and (not length.isdecimal() or len(length) > 12):
+                    raise ImageFailure("图片长度无效")
+                if length and int(length) > limit:
+                    raise ImageFailure("图片超过大小限制")
+                raw = bytearray()
+                while len(raw) <= limit:
+                    _remaining(deadline)
+                    chunk = response.read1(min(65536, limit + 1 - len(raw)))
+                    if not chunk:
+                        break
+                    raw.extend(chunk)
+                if len(raw) > limit or (length and len(raw) != int(length)):
+                    raise ImageFailure("图片传输超过大小限制或不完整")
+                body = bytes(raw)
+                ext = _image_ext(body, "")
+                if _IMAGE_MIME.get(ext) != mime or not _image_size(body):
+                    raise ImageFailure("图片内容无效或与声明类型不符")
+                return body
+        finally:
+            conn.close()
+    raise ImageFailure("图片重定向无效或超过 3 次")
+
+
 def _download_image(url, referer=None, timeout=10, want_proxy=False, *, public_limit=None):
     """外部文件中的图片链接走受限公网传输；站点适配器保留原有代理策略。"""
     if public_limit is not None:
@@ -1212,13 +1270,20 @@ def bind_import_covers(lib, result, images):
     added, keys = [], set()
     previous = result['baseRevision']
     works = {w['id']: w for w in lib['works']}
+    series = {s['id']: s for s in lib.get('series', [])}
     with _media_lock:
         try:
             for row in result['items']:
                 if row.get('coverStatus') != 'pending':
                     continue
                 url = row['coverUrl']
-                work = works[row['targetWorkId']]
+                if row.get('op') == 'update_series':
+                    target = series.get(row.get('seriesId'))
+                    if target is None:
+                        row.update(coverStatus='failed', coverReason='目标系列不存在')
+                        continue
+                else:
+                    target = works[row['targetWorkId']]
                 path, created = store_cover_bytes(images[url], url)
                 if not path:
                     row.update(coverStatus='failed', coverReason='封面文件保存失败')
@@ -1228,14 +1293,27 @@ def bind_import_covers(lib, result, images):
                 keys.add(path)
                 # 仅归属封面，不更换原作品主来源，不重绑其他字段。
                 draft = {'source': {'name': 'link'}, 'coverUrl': url}
-                merged = provenance.adopt(work, dict(work, cover=path), draft, via='import')
-                provenance.record_cover(merged, row.get('downloadedUrl', url))
-                merged['updatedAt'] = now_iso()
-                work.update(merged)
-                if row['state'] == 'matched':
-                    row.update(coverStatus='filled', coverReason='已补齐已有作品的封面')
+                if row.get('op') == 'update_series':
+                    merged = provenance.adopt(target, dict(target, cover=path), draft, via='import')
+                    provenance.record_cover(merged, row.get('downloadedUrl', url))
+                    merged['updatedAt'] = now_iso()
+                    target.update(merged)
+                    row.update(coverStatus='replaced', coverReason='系列封面已替换')
+                elif row.get('op') == 'replace_cover':
+                    merged = provenance.adopt(target, dict(target, cover=path), draft, via='import')
+                    provenance.record_cover(merged, row.get('downloadedUrl', url))
+                    merged['updatedAt'] = now_iso()
+                    target.update(merged)
+                    row.update(coverStatus='replaced', coverReason='现有封面已替换')
                 else:
-                    row.update(coverStatus='created', coverReason='新作封面已保存')
+                    merged = provenance.adopt(target, dict(target, cover=path), draft, via='import')
+                    provenance.record_cover(merged, row.get('downloadedUrl', url))
+                    merged['updatedAt'] = now_iso()
+                    target.update(merged)
+                    if row['state'] == 'matched':
+                        row.update(coverStatus='filled', coverReason='已补齐已有作品的封面')
+                    else:
+                        row.update(coverStatus='created', coverReason='新作封面已保存')
                 if row.get('downloadedUrl'):
                     row['coverReason'] += '（使用 TMDB w500）'
             result['changed'] = bool(result['created'] or result['updated'] or keys)
@@ -1438,42 +1516,20 @@ def validate_immersive_background(value):
     if re.fullmatch(r"/?covers/[A-Za-z0-9_-]+\.(?:png|jpe?g|webp|gif)", value):
         return "/" + value.lstrip("/")
     try:
-        parsed = urlparse(value)
-        valid = (parsed.scheme.lower() in ("http", "https") and parsed.netloc and parsed.hostname
-                 and not parsed.username and not parsed.password and parsed.port != 0)
+        provenance.cover_link(value)
     except ValueError:
-        valid = False
-    if not valid or re.search(r"[\s\x00-\x1f\x7f]", value):
-        raise ValueError("沉浸背景请填写完整的 HTTP 或 HTTPS 图片链接")
+        raise ValueError("沉浸背景请填写公开的 HTTP 或 HTTPS 图片链接") from None
     return value
 
 
 def download_background_image(url):
-    """有界下载用户明确添加的图片直链，沿用现有代理设置。"""
+    """有界下载用户明确添加的图片直链，并固定到已验证的公网地址。"""
     try:
-        proxy = resolve_proxy()
-    except Exception:
-        proxy = None
-    proxies = [proxy, None] if proxy else [None]
-    for px in proxies:
-        try:
-            opener = build_opener(ProxyHandler({"http": px, "https": px} if px else {}))
-            parsed = urlparse(url)
-            request = Request(url, headers={"User-Agent": UA, "Accept": "image/*",
-                                           "Referer": f"{parsed.scheme}://{parsed.netloc}/"})
-            with opener.open(request, timeout=15) as response:
-                if response.status != 200:
-                    continue
-                declared = response.headers.get("Content-Length", "")
-                if declared.isdigit() and int(declared) > BACKGROUND_IMAGE_LIMIT:
-                    raise ValueError("沉浸图片不能超过 20 MB")
-                raw = response.read(BACKGROUND_IMAGE_LIMIT + 1)
-                if len(raw) > BACKGROUND_IMAGE_LIMIT:
-                    raise ValueError("沉浸图片不能超过 20 MB")
-                return raw
-        except (HTTPError, URLError, OSError):
-            continue
-    raise ValueError("图片下载失败，请确认是可访问的图片直链后重试")
+        return _public_background_image(url, 15, BACKGROUND_IMAGE_LIMIT)
+    except ImageFailure as exc:
+        raise ValueError(str(exc)) from None
+    except (TimeoutError, OSError, http.client.HTTPException, ssl.SSLError):
+        raise ValueError("图片下载失败，请确认是可访问的图片直链后重试") from None
 
 
 def save_immersive_image(value):
@@ -1507,6 +1563,19 @@ def save_uploaded_immersive_image(raw):
         ensure_dirs()
         store_media("covers", name, raw, touch=True)
     return {"url": "/covers/" + name, "width": size[0], "height": size[1], "bytes": len(raw)}
+
+
+def save_uploaded_cover(raw):
+    """保存本地选择的主封面；按内容命名，旧封面文件保留以支持撤销。"""
+    if not raw or len(raw) > BACKGROUND_IMAGE_LIMIT:
+        raise ValueError("封面为空或超过 20 MB")
+    size = _image_size(raw)
+    if not size:
+        raise ValueError("文件不是有效的 PNG、JPEG、WebP 或 GIF 图片")
+    path, _ = store_cover_bytes(raw, "local-upload")
+    if not path:
+        raise ValueError("封面保存失败，请检查磁盘空间")
+    return {"url": "/" + path.lstrip("/"), "width": size[0], "height": size[1], "bytes": len(raw)}
 
 
 def add_images_to_zip(archive, lib):
@@ -1615,6 +1684,26 @@ def find_media(kind, name):
         if media_file_info(path):
             return path
     return None
+
+
+def read_local_cover(name):
+    with _media_lock:
+        path = find_media('covers', name)
+        if not path:
+            raise FileNotFoundError(name)
+        return Path(path).read_bytes()
+
+
+def exchange_snapshot():
+    with _lock:
+        revision = library_revision()
+        lib = fill_library_defaults(read_library_file(LIB_PATH))
+        if revision != library_revision():
+            raise provenance.Conflict('档案已变更，请重试')
+        return lib, revision
+
+
+_exchange = exchange_sync.Exchange(BASE_DIR, LIB_PATH, _lock, exchange_snapshot)
 
 
 def iter_media(kind):
@@ -3294,6 +3383,8 @@ class Handler(ArchiveRequestHandler):
             "version": VERSION,
             "versionFile": file_version,
             "versionStale": file_version != VERSION,
+            # 同源浏览器请求使用 Origin；命令行或自动化调用可使用这个一次性 token。
+            "csrfToken": self.csrf_token(),
             "seriesKinds": SERIES_KINDS,
             "seriesRoles": SERIES_ROLES,
             "proxyActive": None, "proxySource": None,
@@ -3304,6 +3395,10 @@ class Handler(ArchiveRequestHandler):
             with _lock:
                 lib = load_library()
                 revision = library_revision()
+                try:
+                    _exchange.ledger.recover(LIB_PATH)
+                except (OSError, ValueError):
+                    common['exchangeIssue'] = '操作包台账恢复失败，请检查本机交换目录'
                 undo_available = bool(write_snapshots())
                 backups = list_backups()
         except LibraryCorrupt as error:
@@ -3340,8 +3435,8 @@ class Handler(ArchiveRequestHandler):
         return self.send_json({"ok": True, "backups": backups})
 
     def handle_local_background(self):
-        length = int(self.headers.get("Content-Length") or 0)
-        if length <= 0 or length > BACKGROUND_IMAGE_LIMIT:
+        length = self.request_length(BACKGROUND_IMAGE_LIMIT)
+        if length <= 0:
             return self.send_json({"ok": False, "error": "沉浸图片为空或超过 20 MB"}, 400)
         with _lock:
             load_library()
@@ -3349,6 +3444,18 @@ class Handler(ArchiveRequestHandler):
         if len(raw) != length:
             return self.send_json({"ok": False, "error": "图片上传不完整，请重试"}, 400)
         return self.send_json({"ok": True, "image": save_uploaded_immersive_image(raw)})
+
+    def handle_cover_upload(self):
+        length = self.request_length(BACKGROUND_IMAGE_LIMIT)
+        if length <= 0:
+            return self.send_json({"ok": False, "error": "封面为空或超过 20 MB"}, 413)
+        raw = self.rfile.read(length)
+        if len(raw) != length:
+            return self.send_json({"ok": False, "error": "封面上传不完整，请重试"}, 400)
+        with _lock:
+            load_library()
+            image = save_uploaded_cover(raw)
+        return self.send_json({"ok": True, "image": image})
 
     def handle_background(self, body):
         with _lock:
@@ -3371,7 +3478,7 @@ class Handler(ArchiveRequestHandler):
     def handle_audio_upload(self):
         self.close_connection = True
         load_library()  # 主档案损坏时，资源写入同样停止。
-        length = int(self.headers.get("Content-Length") or 0)
+        length = self.request_length(AUDIO_LIMIT, allow_empty=True)
         if length <= 0 or length > AUDIO_LIMIT:
             self.close_connection = True
             return self.send_json({"ok": False, "error": "本地 BGM 请选择 30 MB 以内的 MP3 文件"}, 413)
@@ -4109,60 +4216,142 @@ class Handler(ArchiveRequestHandler):
         return self._send(200, data, "text/csv; charset=utf-8",
                           {"Content-Disposition": 'attachment; filename="import_template.csv"'})
 
-    def handle_assistant(self, action, body):
+    def handle_exchange(self, action, body):
         if not isinstance(body, dict):
-            raise ValueError("需要 JSON 对象")
-        owner = ("operation_bundle", LIB_PATH)
+            raise ValueError('需要 JSON 对象')
+        config = _exchange.config
+        try:
+            if action == 'status':
+                return self.send_json(dict(ok=True, **config.status()))
+            if action == 'config':
+                return self.send_json(dict(ok=True, **config.configure(body)))
+            if action == 'test':
+                config.client(body).test()
+                return self.send_json(dict(ok=True))
+            client = config.client()
+            if action == 'preview':
+                bundle, digest = _exchange.download(client, body.get('name'))
+                return self.preview_assistant(body, bundle, digest, client.destination)
+            if action == 'covers':
+                lib, revision = exchange_snapshot()
+                result = cover_pack.sync(lib, revision, read_local_cover, _exchange.cache, client)
+            else:
+                result = _exchange.check(client, body.get('startup') is True)
+            return self.send_json(dict(ok=True, **result))
+        except OSError:
+            raise ValueError('无法读写交换记录或连接坚果云，请检查本地磁盘和网络') from None
+
+    def handle_cover_pack(self):
+        try:
+            lib, revision = exchange_snapshot()
+            data = cover_pack.export_zip(lib, revision, read_local_cover, _exchange.cache)
+        except (ValueError, OSError) as exc:
+            error = str(exc) if isinstance(exc, ValueError) else '封面缓存读写失败，请检查磁盘空间'
+            return self.send_json(dict(ok=False, error=error), 409)
+        name = f'cover_pack_{exchange_sync.timestamp()}.zip'
+        self._send(200, data, 'application/zip', {'Content-Disposition': f'attachment; filename="{name}"'})
+
+    def preview_assistant(self, body, bundle, digest, destination=None):
+        owner = ('operation_bundle', LIB_PATH)
         with _lock:
             revision = library_revision()
-            if action == "preview":
-                bundle = body.get("bundle")
-                assistant_exchange.validate_bundle(bundle)
-                if bundle["baseRevision"] != revision and body.get("repreviewRevision") != revision:
-                    return self.send_json({"ok": False, "error": "操作包来源版本与本地不同，请按当前档案重新预览",
-                                           "currentRevision": revision}, 409)
-            else:
-                bundle = provenance.checked_preview(owner, body, revision, consume=True)
-                if action == "cancel":
-                    return self.send_json({"ok": True, "changed": False})
+            _exchange.ledger.recover(LIB_PATH)
+            previous = _exchange.ledger.get(digest)
+            repreview = body.get('repreviewRevision') == revision
+            # 兼容 v1 对象调用方显式要求的重新预览。文件和云端始终按原始字节去重。
+            legacy_retry = (destination is None and 'bundle' in body and 'fileText' not in body
+                            and repreview and bundle['protocolVersion'] == 1)
+            if previous and not legacy_retry:
+                return self.send_json(dict(ok=True, type='operation_preview', alreadyProcessed=True,
+                                           message='此操作包已处理', changed=False, receipt=previous, sha256=digest))
+            if bundle['baseRevision'] != revision and not repreview:
+                return self.send_json(dict(ok=False, error='操作包来源版本与本地不同，请按当前档案重新预览',
+                                           currentRevision=revision), 409)
             lib = fill_library_defaults(read_library_file(LIB_PATH))
             result = plan_assistant(lib, bundle)
+            if previous and result['changed']:
+                raise provenance.Conflict('此操作包已处理，请使用最新镜像生成新的操作包')
             check_library(lib)
             if revision != library_revision():
-                raise provenance.Conflict("档案已更新，请重新预览")
-            result.update(ok=True, baseRevision=revision, sourceRevision=bundle["baseRevision"], protocolVersion=1)
-            if action == "preview":
-                for row in result["items"]:
-                    if row["state"] == "created":
-                        row.pop("targetWorkId", None)  # 正式 ID 在保存时分配
-                result.update(type="operation_preview", previewId=provenance.remember_preview(owner, revision, bundle))
-        if action == "apply":
-            images = prepare_cover_downloads(result["items"])
-            with _lock:
-                if revision != library_revision():
-                    raise provenance.Conflict("下载期间档案已更新，请重新预览")
-                with bind_import_covers(lib, result, images) as media_keys:
-                    if result["changed"]:
-                        check_library(lib)
-                        save_library(lib, media_keys=media_keys)
-                result.update(type="operation_result", revision=library_revision())
+                raise provenance.Conflict('档案已更新，请重新预览')
+            result.update(ok=True, baseRevision=revision, sourceRevision=bundle['baseRevision'],
+                          protocolVersion=bundle['protocolVersion'])
+            if destination is None and _exchange.config.status()['configured']:
+                destination = _exchange.config.client().destination
+            plan = dict(lib=lib, result=result, digest=digest, destination=destination, retry=bool(previous))
+            token = provenance.remember_preview(owner, revision, plan)
+            if bundle['protocolVersion'] == 1:
+                for row in result['items']:
+                    if row['state'] == 'created':
+                        row.pop('targetWorkId', None)
+        return self.send_json(dict(result, type='operation_preview', previewId=token, sha256=digest))
+
+    def handle_assistant(self, action, body):
+        if not isinstance(body, dict):
+            raise ValueError('需要 JSON 对象')
+        if action == 'preview':
+            if 'fileText' in body:
+                if not isinstance(body['fileText'], str):
+                    raise ValueError('需要 UTF-8 操作包文件')
+                bundle, digest = exchange_sync.parse_file(body['fileText'].encode('utf-8'))
+            else:
+                bundle = body.get('bundle')
+                assistant_exchange.validate_bundle(bundle)
+                digest = hashlib.sha256(exchange_sync.encode(bundle)).hexdigest()
+            return self.preview_assistant(body, bundle, digest)
+        with _lock:
+            revision = library_revision()
+            plan = provenance.checked_preview(('operation_bundle', LIB_PATH), body, revision, consume=True)
+            if action == 'cancel':
+                return self.send_json(dict(ok=True, changed=False))
+        lib, result = plan['lib'], plan['result']
+        digest, destination = plan['digest'], plan['destination']
+        images = prepare_cover_downloads(result['items'])
+        ledger = _exchange.ledger
+        with _lock:
+            if revision != library_revision():
+                raise provenance.Conflict('下载期间档案已更新，请重新预览')
+            ledger.recover(LIB_PATH)
+            if not plan['retry'] and ledger.get(digest):
+                raise provenance.Conflict('此操作包已处理')
+            with bind_import_covers(lib, result, images) as media_keys:
+                result['type'] = 'operation_result'
                 result['coverSummary'] = {state: sum(row.get('coverStatus') == state for row in result['items'])
-                                          for state in ('created', 'filled', 'skipped', 'failed')}
+                                          for state in ('replaced', 'created', 'filled', 'skipped', 'failed')}
+                if result['changed']:
+                    check_library(lib)
+                    ledger.stage(digest, result, destination, lib)
+                    save_library(lib, media_keys=media_keys)
+            result['revision'] = library_revision()
+            try:
+                ledger.record(digest, result, destination)
+                ledger.journal.unlink(missing_ok=True)
+            except OSError:
+                if not result['changed']:
+                    raise
+                return self.send_json(dict(result, exchange=dict(errors=['档案已保存，台账待恢复，请检查磁盘后重试同步'])))
+        # 先完成本地提交。网络错误单独返回，助手协议回执中不写入通道状态。
+        if destination:
+            try:
+                client = _exchange.config.client()
+                if client.destination != destination:
+                    raise ValueError('同步配置已更换，请切回原交换目录补传')
+                delivery = _exchange.run(client, check=False)
+            except ValueError as exc:
+                delivery = dict(errors=[str(exc)])
+            except OSError:
+                delivery = dict(errors=['回执或镜像待补传，请检查磁盘和网络'])
+            return self.send_json(dict(result, exchange=delivery))
         return self.send_json(result)
 
     def handle_mirror(self):
         try:
-            with _lock:
-                revision = library_revision()
-                lib = fill_library_defaults(read_library_file(LIB_PATH))
-                if revision != library_revision():
-                    raise ValueError("档案已变更")
-            snapshot = assistant_exchange.mirror_snapshot(lib, revision)
-            payload = json.dumps(snapshot, ensure_ascii=False, allow_nan=False, indent=2).encode("utf-8")
+            lib, revision = exchange_snapshot()
+            payload = exchange_sync.encode(assistant_exchange.mirror_snapshot(lib, revision))
         except (ValueError, OSError, TypeError, KeyError):
-            return self.send_json({"ok": False, "error": "镜像生成失败，请检查档案，保留上次镜像"}, 409)
-        name = f"mirror_snapshot_{datetime.now():%Y%m%d_%H%M%S_%f}.json"
-        self._send(200, payload, extra_headers={"Content-Disposition": f'attachment; filename="{name}"'})
+            return self.send_json({'ok': False, 'error': '镜像生成失败，请检查档案，保留上次镜像'}, 409)
+        name = f'mirror_snapshot_{exchange_sync.timestamp()}.json'
+        self._send(200, payload, extra_headers={'Content-Disposition': f'attachment; filename="{name}"'})
 
     def handle_export(self, with_covers):
         if not with_covers:
@@ -4190,7 +4379,7 @@ class Handler(ArchiveRequestHandler):
                 self.close_connection = True
 
     def handle_import_zip(self, mode):
-        remaining = int(self.headers.get("Content-Length") or 0)
+        remaining = self.request_length(IMPORT_ZIP_LIMIT)
         if remaining <= 0 or mode not in ("merge", "replace"):
             self.close_connection = True
             raise ValueError("ZIP 文件为空或导入方式不正确")
@@ -4488,6 +4677,8 @@ def serve_project(httpd, control):
         corrupt_error = f"{e.reason}：{e.detail}" if e.detail else e.reason
         log_event("startup", "load", "corrupt", corrupt_error, logging.ERROR)
     httpd.updater = update_release.Coordinator(httpd, BASE_DIR, VERSION, LIB_VERSION)
+    if work_count is not None:
+        _exchange.start(log_event)
     httpd.upscale = UpscaleJobs()
     httpd.instance = os.environ.get("PEA_UPDATE_INSTANCE") or uuid.uuid4().hex
     port = httpd.server_address[1]

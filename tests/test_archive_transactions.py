@@ -363,7 +363,7 @@ class TestArchiveTransactions(core.ServerCase):
             status, result = core.http_json("POST", "/api/undo")
         self.assertEqual(status, 500, result)
         copy, = self.safety.iterdir()
-        self.assertIn(copy.name, result["error"])
+        self.assertEqual(result["error"], "本地服务暂时失败，请查看日志")
         self.assertEqual(copy.read_bytes(), before)
         self.assertEqual(len(server.write_snapshots()), 1)
 

@@ -15,7 +15,9 @@ MP3 = (b'\xff\xfb\x90\x64' + b'\x00' * 413) * 100
 
 
 def request(method, path, raw=None, headers=None):
-    req = urllib.request.Request(core.BASE_URL + path, data=raw, method=method, headers=headers or {})
+    merged = {"Origin": core.BASE_URL, "Content-Type": "audio/mpeg" if path == "/api/audio" else "application/json"}
+    merged.update(headers or {})
+    req = urllib.request.Request(core.BASE_URL + path, data=raw, method=method, headers=merged)
     try:
         with urllib.request.urlopen(req, timeout=10) as response:
             return response.status, response.read(), response.headers

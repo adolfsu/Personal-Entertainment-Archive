@@ -95,11 +95,14 @@ def corrupt_library_info(error, *, path, datetime):
             "error_detail": f"{type(error).__name__}: {error}"}
 
 
+def library_bytes(lib):
+    # 主档案按字段换行，使用标准库的快速编码路径。导出文件单独保留层级缩进。
+    return json.dumps(lib, ensure_ascii=False, separators=(",\n", ": ")).encode("utf-8")
+
+
 def write_library(lib, *, media_keys=None, path, atomic_write_bytes, ensure_dirs, organize_saved_media):
     ensure_dirs()
-    # 主档案按字段换行，使用标准库的快速编码路径。导出文件单独保留层级缩进。
-    raw = json.dumps(lib, ensure_ascii=False, separators=(",\n", ": ")).encode("utf-8")
-    atomic_write_bytes(path, raw)
+    atomic_write_bytes(path, library_bytes(lib))
     organize_saved_media(lib, media_keys)
 
 

@@ -25,7 +25,7 @@ def png(color=(43, 76, 102)):
 class TestLocalBackgroundMedia(core.ServerCase):
     def test_local_upload_validates_bytes_and_saves_deduplicated_original(self):
         raw = png((11, 90, 180))
-        request = core.urllib.request.Request(core.BASE_URL + '/api/backgrounds/local', data=raw, method='POST', headers={'Content-Type':'application/octet-stream'})
+        request = core.urllib.request.Request(core.BASE_URL + '/api/backgrounds/local', data=raw, method='POST', headers={'Content-Type':'application/octet-stream', 'Origin': core.BASE_URL})
         with core.urllib.request.urlopen(request, timeout=15) as response:
             status, result = response.status, json.loads(response.read())
         self.assertEqual(status, 200)
@@ -36,7 +36,7 @@ class TestLocalBackgroundMedia(core.ServerCase):
 
     def test_local_upload_rejects_invalid_and_oversized_files(self):
         for raw in [b'not an image']:
-            request = core.urllib.request.Request(core.BASE_URL + '/api/backgrounds/local', data=raw, method='POST', headers={'Content-Type':'application/octet-stream'})
+            request = core.urllib.request.Request(core.BASE_URL + '/api/backgrounds/local', data=raw, method='POST', headers={'Content-Type':'application/octet-stream', 'Origin': core.BASE_URL})
             status = None
             try:
                 with core.urllib.request.urlopen(request, timeout=15) as response: status = response.status
@@ -124,16 +124,15 @@ class TestLocalBackgroundMedia(core.ServerCase):
         response = mock.MagicMock()
         response.__enter__.return_value = response
         response.status = 200
-        response.headers = {}
-        response.read.return_value = b'x' * 17
-        opener = mock.Mock()
-        opener.open.return_value = response
+        response.getheader.side_effect = lambda name: 'image/png' if name == 'Content-Type' else None
+        response.read1.return_value = b'x' * 17
+        connection = mock.Mock()
+        connection.getresponse.return_value = response
         with mock.patch.object(core.server, 'BACKGROUND_IMAGE_LIMIT', 16), \
-             mock.patch.object(core.server, 'resolve_proxy', return_value=None), \
-             mock.patch.object(core.server, 'build_opener', return_value=opener):
+             mock.patch.object(core.server, '_public_connection', return_value=connection):
             with self.assertRaises(ValueError):
                 core.server.download_background_image('https://example.com/a.png')
-        response.read.assert_called_once_with(17)
+        response.read1.assert_called_once_with(17)
 
     def test_local_order_preserved_for_work_series_and_undo_without_redownload(self):
         first, _ = self.add()

@@ -1,0 +1,2 @@
+# Optional for the main archive; required for cover-pack export and sync.
+Pillow>=9.1

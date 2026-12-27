@@ -60,8 +60,9 @@ BASE_URL = ""
 
 def http(method, path, body=None):
     data = json.dumps(body).encode("utf-8") if body is not None else None
+    headers = {"Content-Type": "application/json", "Origin": BASE_URL}
     req = urllib.request.Request(BASE_URL + path, data=data, method=method,
-                                 headers={"Content-Type": "application/json"})
+                                 headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=15) as resp:
             return resp.status, resp.read()
@@ -465,8 +466,7 @@ class TestBackupRestore(ServerCase):
             self.assertEqual(read_bytes(server.LIB_PATH), original)
             self.assertEqual(read_bytes(snapshot), original)
             staged, = [name for name in os.listdir(server.DATA_DIR) if name.startswith(".clear-")]
-            self.assertIn(staged, result["error"])
-            self.assertIn(os.listdir(folder)[0], result["error"])
+            self.assertEqual(result["error"], "本地服务暂时失败，请查看日志")
             self.assertEqual(read_bytes(os.path.join(server.DATA_DIR, staged, os.path.relpath(safety, TMP))), original)
 
     def test_path_traversal_is_rejected(self):
@@ -961,7 +961,7 @@ class TestUndo(ServerCase):
                                       ("PATCH", path, {"title": "修改"}), ("DELETE", path, None)):
                 status, data = http_json(method, url, body)
                 self.assertEqual(status, 500, data)
-                self.assertIn("快照", data["error"])
+                self.assertEqual(data["error"], "本地服务暂时失败，请查看日志")
                 self.assertEqual(read_bytes(server.LIB_PATH), before)
                 self.assertEqual(server.write_snapshots(), snapshots)
 
