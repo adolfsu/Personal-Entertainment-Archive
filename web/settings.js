@@ -146,6 +146,89 @@
     });
   }
 
+  function bindDesktopControls() {
+    if (!window.PEA_DESKTOP) return;
+    const state = el("#desktopStatus");
+    const refresh = async () => {
+      try { const result = await window.PEA_DESKTOP.action("status"); state.textContent = result.text || "服务状态暂不可用"; }
+      catch (error) { state.textContent = error.message || "无法读取服务状态"; }
+    };
+    el("#desktopRefresh").onclick = refresh;
+    el("#desktopRestart").onclick = async () => {
+      if (!confirm("重启本地服务？请先保存正在编辑的内容。")) return;
+      try { const result = await window.PEA_DESKTOP.action("restart"); state.textContent = result.text; }
+      catch (error) { state.textContent = error.message || "重启失败"; }
+    };
+    el("#desktopStop").onclick = async () => {
+      if (!confirm("停止本地服务？当前未保存的编辑内容将无法提交。")) return;
+      try { const result = await window.PEA_DESKTOP.action("stop"); state.textContent = result.text; }
+      catch (error) { state.textContent = error.message || "停止失败"; }
+    };
+    el("#desktopDiagnostics").onclick = async () => {
+      try { const result = await window.PEA_DESKTOP.action("status"); await navigator.clipboard.writeText(result.text || "本地服务暂未就绪"); state.textContent = "诊断信息已复制到剪贴板。"; }
+      catch (error) { state.textContent = error.message || "复制诊断信息失败"; }
+    };
+    for (const [id, action] of [["desktopProject","project"],["desktopData","data"],["desktopBackups","backups"],["desktopLogs","logs"],["desktopLogFile","log_file"]]) {
+      el(`#${id}`).onclick = async () => { try { await window.PEA_DESKTOP.action(action); } catch (error) { state.textContent = error.message || "无法打开位置"; } };
+    }
+    refresh();
+  }
+
+  function bindUpscaleControls() {
+    const panel = panelFor("media");
+    const status = el("#upscaleStatus"), groupsEl = el("#upscaleGroups");
+    let catalog = null, job = null, selected = null, timer = null;
+    const busy = () => !!job?.active;
+    function render() {
+      if (!catalog) return;
+      groupsEl.innerHTML = catalog.groups.map(group => `<label class="option-line"><input type="radio" name="upscaleGroup" value="${esc(group.id)}" ${selected === group.id ? "checked" : ""} ${busy() ? "disabled" : ""}><span>${esc(group.label)} · ${esc(group.span)} · ${group.count} 张 · 推荐 ${group.recommended}px</span></label>`).join("");
+      const group = catalog.groups.find(row => row.id === selected);
+      const height = Number(el("#upscaleHeight").value);
+      el("#upscaleStart").disabled = busy() || !job?.tested || !group || !group.eligible[String(height)];
+      el("#upscaleCancel").disabled = !busy() || job.phase === "committing";
+      el("#upscaleIssues").hidden = !(job?.issues?.length);
+      el("#upscaleExcluded").textContent = Object.entries(catalog.excluded || {}).map(([name, count]) => `未纳入：${name} ${count}`).join("，");
+      groupsEl.querySelectorAll("input").forEach(input => input.onchange = () => { selected = input.value; render(); });
+    }
+    async function catalogLoad() {
+      const result = await api("/api/upscale/catalog");
+      if (!result.ok) { status.textContent = result.error || "分组读取失败"; return; }
+      catalog = result;
+      if (!catalog.groups.some(row => row.id === selected)) selected = catalog.groups.find(row => row.count)?.id || catalog.groups[0]?.id;
+      render();
+    }
+    async function poll() {
+      if (!panel.isConnected) { clearInterval(timer); return; }
+      const result = await api("/api/upscale/status");
+      if (!result.ok) { status.textContent = result.error || "状态读取失败"; return; }
+      job = result;
+      status.textContent = `${result.tested ? "显卡检测通过" : result.present ? "组件已找到，待检测" : "首次使用可安装高清化组件（约 9 MB）"} · ${result.total > 0 ? `${result.done}/${result.total} · ` : ""}${result.message || ""}`;
+      render();
+      if (!result.active && ["finished","failed","cancelled"].includes(result.phase)) { await catalogLoad(); }
+    }
+    async function action(name, body = {}) {
+      status.textContent = "正在执行…";
+      const result = await api(`/api/upscale/${name}`, {method:"POST", body});
+      if (!result.ok) { status.textContent = result.error || "操作失败"; return; }
+      if (result.phase) job = result;
+      await poll();
+    }
+    el("#upscaleInstall").onclick = () => action("install");
+    el("#upscaleDetect").onclick = () => action("detect");
+    el("#upscaleFolder").onclick = async () => {
+      if (!window.PEA_DESKTOP) { status.textContent = "选择本机目录需要桌面版"; return; }
+      try { const chosen = await window.PEA_DESKTOP.action("choose_upscale_folder"); if (chosen.folder) await action("detect", {folder:chosen.folder}); }
+      catch (error) { status.textContent = error.message || "无法选择目录"; }
+    };
+    el("#upscaleRefresh").onclick = catalogLoad;
+    el("#upscaleHeight").onchange = render;
+    el("#upscaleStart").onclick = () => { const group = catalog?.groups.find(row => row.id === selected); if (group) action("start", {group:group.id, height:Number(el("#upscaleHeight").value), token:group.token}); };
+    el("#upscaleCancel").onclick = () => action("cancel");
+    el("#upscaleIssues").onclick = () => { el("#upscaleIssueText").textContent = job?.issues?.join("\n") || ""; el("#upscaleIssueDetails").hidden = false; el("#upscaleIssueDetails").open = true; };
+    timer = setInterval(poll, 900);
+    Promise.all([poll(), catalogLoad()]);
+  }
+
   const sourcesHTML = `
     <details id="sourcePanel" class="source-settings">
       <summary>TMDB 与来源健康 <small>单独保存</small></summary>
@@ -431,6 +514,12 @@
       <p class="tip">每天另存一份，固定保留 15 天。下面的导入与恢复单独执行。</p>
       ${backupManager.settingsHTML}`;
     const media = `
+      <div class="settings-caption"><h4>大图高清化</h4><span>可选的本机 GPU 工具</span></div>
+      <p class="tip" id="upscaleStatus" role="status">正在读取组件状态…</p>
+      <div class="media-cleanup-actions"><button type="button" class="btn btn-sm" id="upscaleInstall">一键安装组件</button><button type="button" class="btn btn-sm" id="upscaleDetect">检测此电脑</button><button type="button" class="btn btn-sm" id="upscaleFolder">选择已有目录</button><button type="button" class="btn btn-sm" id="upscaleRefresh">刷新分组</button></div>
+      <div id="upscaleGroups"></div><p class="tip" id="upscaleExcluded"></p>
+      <div class="media-cleanup-actions"><label>目标高度 <select id="upscaleHeight"><option>1080</option><option>1440</option><option>2160</option><option>2880</option></select></label><button type="button" class="btn btn-sm btn-primary" id="upscaleStart" disabled>整组高清化</button><button type="button" class="btn btn-sm" id="upscaleCancel" disabled>取消本批</button><button type="button" class="btn btn-sm" id="upscaleIssues" hidden>失败明细</button></div>
+      <details id="upscaleIssueDetails" hidden><summary>失败明细</summary><pre id="upscaleIssueText"></pre></details>
       <div class="settings-caption"><h4>素材整理</h4><span>单独执行</span></div>
       <p class="tip">先备份，再将图片与音乐按作品分类整理。</p>
       <div class="media-cleanup-actions"><button type="button" class="btn" id="mediaOrganize">按分类整理素材</button></div>
@@ -447,6 +536,7 @@
       </div>
       `;
     const about = `
+      ${window.PEA_DESKTOP ? `<div class="settings-caption"><h4>桌面服务</h4><span>原控制台功能</span></div><p class="tip" id="desktopStatus" role="status">正在读取服务状态…</p><div class="media-cleanup-actions"><button type="button" class="btn btn-sm" id="desktopRefresh">刷新状态</button><button type="button" class="btn btn-sm" id="desktopRestart">重启服务</button><button type="button" class="btn btn-sm" id="desktopStop">停止服务</button><button type="button" class="btn btn-sm" id="desktopDiagnostics">复制诊断</button><button type="button" class="btn btn-sm" id="desktopProject">项目目录</button><button type="button" class="btn btn-sm" id="desktopData">数据目录</button><button type="button" class="btn btn-sm" id="desktopBackups">备份目录</button><button type="button" class="btn btn-sm" id="desktopLogs">日志目录</button><button type="button" class="btn btn-sm" id="desktopLogFile">打开 app.log</button></div>` : ""}
       <div class="settings-caption"><h4>娱乐档案</h4><span>${esc(versionText(S.version))}</span></div>
       ${versionStaleNote()}
       <div class="media-cleanup-actions" style="margin-top:8px">
@@ -578,6 +668,8 @@
       save.hidden = !fields.some(([name]) => name === key);
       if (key === "backup" && (!opened.has(key) || panelFor(key).dataset.refresh)) backupManager.loadBackups();
       if (key === "about" && !opened.has(key)) bindProjectUpdate();
+      if (key === "about" && !opened.has(key) && window.PEA_DESKTOP) bindDesktopControls();
+      if (key === "media" && !opened.has(key)) bindUpscaleControls();
       opened.add(key);
       update();
     }

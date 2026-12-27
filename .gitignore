@@ -25,6 +25,9 @@ Thumbs.db
 *.tmp-*
 .pea-updates/
 .pea-control/
+.pea-desktop/
+/desktop/target/
+/desktop/gen/
 dist/
 
 # Archived handoff notes and isolated demo; the project source lives at the root.

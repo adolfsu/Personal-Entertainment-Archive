@@ -43,20 +43,8 @@ if ($FinishUpscale) {
     }
     exit 0
 }
-Add-Type -AssemblyName System.Windows.Forms, System.Drawing, System.Net.Http
-[Windows.Forms.Application]::EnableVisualStyles()
-$project = [IO.Path]::GetFullPath($PSScriptRoot)
-$control = Join-Path $project '.pea-control'
-$logs = Join-Path $project 'logs'
-$updateFile = Join-Path $project '.pea-updates\state.json'
-$serverScript = Join-Path $project 'server.py'
-$sha = [Security.Cryptography.SHA256]::Create()
-$key = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($project.ToUpperInvariant()))).Replace('-', '')
-$sha.Dispose()
-$first = $false
-$mutex = [Threading.Mutex]::new($true, "Local\PEA-Console-$key", [ref]$first)
-$activate = [Threading.EventWaitHandle]::new($false, [Threading.EventResetMode]::AutoReset, "Local\PEA-Show-$key")
-if (!$first) { $null = $activate.Set(); $activate.Dispose(); $mutex.Dispose(); exit }
+Write-Host '图形控制台已并入娱乐档案桌面窗口。请双击项目根目录中的 娱乐档案.exe。'
+exit 0
 
 $handler = [Net.Http.HttpClientHandler]::new()
 $handler.UseProxy = $false

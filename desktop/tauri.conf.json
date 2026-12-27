@@ -1,0 +1,23 @@
+{
+  "productName": "娱乐档案",
+  "version": "1.26.0",
+  "identifier": "app.pea.archive",
+  "build": {
+    "frontendDist": "shell"
+  },
+  "app": {
+    "windows": [],
+    "security": {
+      "capabilities": [
+        "archive-desktop"
+      ],
+      "csp": "default-src 'self'; style-src 'self'; script-src 'self'"
+    }
+  },
+  "bundle": {
+    "active": false,
+    "icon": [
+      "../desktop.ico"
+    ]
+  }
+}

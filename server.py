@@ -4680,13 +4680,16 @@ def serve_project(httpd, control):
     if work_count is not None:
         _exchange.start(log_event)
     httpd.upscale = UpscaleJobs()
-    httpd.instance = os.environ.get("PEA_UPDATE_INSTANCE") or uuid.uuid4().hex
+    desktop_instance = os.environ.get("PEA_DESKTOP_INSTANCE", "")
+    if not re.fullmatch(r"[a-f0-9]{32}", desktop_instance):
+        desktop_instance = ""
+    httpd.instance = os.environ.get("PEA_UPDATE_INSTANCE") or desktop_instance or uuid.uuid4().hex
     port = httpd.server_address[1]
     stop_id = uuid.uuid4().hex
     record = control / "service.json"
     request = control / f"stop-{stop_id}"
     update_release.write_json(record, {"project": BASE_DIR, "pid": os.getpid(), "port": port, "version": VERSION,
-                                       "instance": httpd.instance, "stop": stop_id})
+                                       "instance": httpd.instance, "stop": stop_id, "desktop": desktop_instance})
     print("=" * 52)
     print("  娱乐档案 · 本地服务")
     print(f"  当前版本：{VERSION}（读取自 VERSION 文件）")

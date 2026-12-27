@@ -1,0 +1,5 @@
+html { color-scheme: light dark; font-family: 'Microsoft YaHei UI', system-ui, sans-serif; }
+body { margin: 0; background: Canvas; color: CanvasText; display: grid; place-items: center; min-height: 100vh; }
+main { max-width: 38rem; text-align: center; padding: 2rem; }
+h1 { font-size: 2rem; }
+.hint { opacity: .72; font-size: .9rem; }

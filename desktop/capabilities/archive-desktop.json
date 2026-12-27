@@ -1,0 +1,16 @@
+{
+  "identifier": "archive-desktop",
+  "description": "Fixed desktop controls for the archive window on the local backend.",
+  "local": false,
+  "remote": {
+    "urls": [
+      "http://127.0.0.1:8777/*"
+    ]
+  },
+  "windows": [
+    "archive"
+  ],
+  "permissions": [
+    "allow-desktop-action"
+  ]
+}
