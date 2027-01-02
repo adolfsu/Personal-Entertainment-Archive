@@ -89,9 +89,9 @@ class ArchiveRequestHandler(BaseHTTPRequestHandler):
             self.wfile.write(body)
         except Exception:
             return
-        if code == 413 and self.close_connection:
-            # Windows 在请求体仍在发送时直接关闭套接字可能丢失 413 响应。
-            # 先发出响应和 FIN，再限时丢弃在途数据，不解析或保存超限内容。
+        if code in (403, 413, 415) and self.close_connection:
+            # 来源、大小或类型校验可能在请求体发完前拒绝请求。Windows 直接关闭会丢失响应。
+            # 先发出响应和 FIN，再限时丢弃在途数据，不解析或保存被拒绝的内容。
             try:
                 self.connection.shutdown(socket.SHUT_WR)
                 deadline = time.monotonic() + 0.1

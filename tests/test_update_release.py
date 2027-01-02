@@ -34,6 +34,92 @@ class TestUpdateRelease(unittest.TestCase):
             (self.base / name).mkdir()
             (self.base / name / "keep").write_bytes(name.encode())
 
+    def add_desktop(self):
+        desktop = self.base / 'desktop'
+        desktop.mkdir()
+        (desktop / 'Cargo.toml').write_bytes(
+            b'[package]\r\nname = "pea-desktop"\r\nversion = "1.9.0"\r\n[dependencies]\r\nlib = { version = "1.9.0" }\r\n')
+        (desktop / 'Cargo.lock').write_bytes(
+            b'version = 4\n[[package]]\nname = "lib"\nversion = "1.9.0"\n'
+            b'[[package]]\nname = "pea-desktop"\nversion = "1.9.0"\n')
+        (desktop / 'tauri.conf.json').write_bytes(b'{"version": "1.9.0", "app": {}}\n')
+        return desktop
+
+    def test_strict_root_version_rejected_before_build_or_sync(self):
+        desktop = self.add_desktop()
+        for invalid in ('1.9', 'v1.9.0', '1.09.0', '1.9.0-beta', '1.9.0+build', '1.9.0 ', '1.9.0\n2.0.0'):
+            with self.subTest(invalid=invalid):
+                (self.base / 'VERSION').write_text(invalid, encoding='utf-8')
+                with self.assertRaisesRegex(updater.UpdateError, 'VERSION.*三段'):
+                    updater.build_package(self.base, self.base / 'dist', 2)
+                with self.assertRaisesRegex(updater.UpdateError, 'VERSION.*三段'):
+                    updater.sync_versions(self.base)
+        self.assertFalse((self.base / 'dist').exists())
+        self.assertEqual(updater.read_json(desktop / 'tauri.conf.json')['version'], '1.9.0')
+
+    def test_desktop_mismatch_blocks_packaging_and_names_the_field(self):
+        desktop = self.add_desktop()
+        (desktop / 'tauri.conf.json').write_bytes(b'{"version":"1.8.7"}')
+        with self.assertRaisesRegex(updater.UpdateError, r'desktop/tauri.conf.json.*1.8.7.*1.9.0'):
+            updater.build_package(self.base, self.base / 'dist', 2)
+        self.assertFalse((self.base / 'dist').exists())
+
+    def test_all_static_versions_checked_and_repaired_without_changing_other_parameters(self):
+        self.add_desktop()
+        index = self.base / 'web/index.html'
+        original = (b'<script src="/static/app.js?v=1.9.0"></script>\r\n'
+                    b'<link href="/static/style.css?a=b&amp;v=invalid#x">\r\n'
+                    b'<script src="/static/new.js"></script>\r\n')
+        index.write_bytes(original)
+        with self.assertRaises(updater.UpdateError) as error:
+            updater.check_versions(self.base)
+        self.assertIn('web/index.html:2 /static/style.css', str(error.exception))
+        self.assertIn('web/index.html:3 /static/new.js', str(error.exception))
+        updater.sync_versions(self.base)
+        self.assertEqual(index.read_bytes(), original.replace(b'invalid', b'1.9.0').replace(b'new.js', b'new.js?v=1.9.0'))
+        index.write_bytes(b'<script src="/static/app.js?v=1.9.0&v=1.9.0"></script>')
+        with self.assertRaisesRegex(updater.UpdateError, '重复'):
+            updater.check_versions(self.base)
+
+    def test_sync_preserves_dependency_versions_and_refreshes_both_manifests(self):
+        desktop = self.add_desktop()
+        out = updater.build_package(self.base, self.base / 'dist', 2)
+        (self.base / 'VERSION').write_bytes(b'1.10.0\n')
+        with self.assertRaises(updater.UpdateError) as error:
+            updater.check_versions(self.base, out)
+        for name in ('desktop/Cargo.toml', 'desktop/Cargo.lock', 'desktop/tauri.conf.json', 'web/index.html',
+                     'pea-update.json', 'pea-update.zip!pea-update.json', 'pea-update.zip!VERSION'):
+            self.assertIn(name, str(error.exception))
+        self.assertEqual(updater.sync_versions(self.base), '1.10.0')
+        self.assertIn(b'version = "1.10.0"\r\n[dependencies]\r\nlib = { version = "1.9.0" }',
+                      (desktop / 'Cargo.toml').read_bytes())
+        self.assertIn(b'name = "lib"\nversion = "1.9.0"', (desktop / 'Cargo.lock').read_bytes())
+        release = updater.validate_release(updater.read_json(out / updater.METADATA))
+        self.assertEqual(release['version'], '1.10.0')
+        updater.unpack_package(out / updater.PACKAGE, self.base / 'verified', release)
+        updater.write_json(out / updater.METADATA, dict(release, version='1.10.0-dev'))
+        with self.assertRaisesRegex(updater.UpdateError, r'pea-update.json.*1.10.0-dev'):
+            updater.build_package(self.base, out, 2)
+
+    def test_sync_rolls_back_files_if_packaging_fails(self):
+        desktop = self.add_desktop()
+        out = updater.build_package(self.base, self.base / 'dist', 2)
+        files = [*desktop.iterdir(), self.base / 'web/index.html', out / updater.METADATA, out / updater.PACKAGE]
+        before = {path: path.read_bytes() for path in files}
+        (self.base / 'VERSION').write_bytes(b'2.0.0')
+        replace = updater.os.replace
+
+        def fail_manifest(source, target):
+            if target == out / updater.METADATA:
+                raise PermissionError('busy')
+            return replace(source, target)
+
+        with patch.object(updater.os, 'replace', side_effect=fail_manifest):
+            with self.assertRaises(PermissionError):
+                updater.sync_versions(self.base)
+        self.assertEqual([p.name for p in files if p.read_bytes() != before[p]], [])
+        self.assertEqual(updater.sync_versions(self.base), '2.0.0')
+
     def test_build_rejects_static_resource_version_mismatch(self):
         (self.base / "web/index.html").write_text('<script src="/static/app.js?v=1.8.9"></script>', encoding="ascii")
         with self.assertRaisesRegex(updater.UpdateError, "静态资源版本参数不一致"):

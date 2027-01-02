@@ -1,3 +1,11 @@
+# 测试、依赖和覆盖率产物
+node_modules/
+.pytest_cache/
+.ruff_cache/
+htmlcov/
+.coverage
+.coverage.*
+coverage.xml
 __pycache__/
 *.py[cod]
 .Trash-0/

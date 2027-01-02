@@ -115,7 +115,8 @@ python server.py
 │  └─ undo-used/       # 已被撤销消费的快照
 ├─ logs/app.log        # 本地运行日志（2 MB × 3 份滚动，密钥自动脱敏）
 ├─ tests/              # 后端 unittest + 前端断言 + 隔离浏览器验收脚本
-├─ 运行测试.bat         # 一键跑测试
+├─ check.py           # 版本、编译、后端和前端一键检查
+├─ 运行测试.bat         # 单独运行后端测试
 ├─ 使用说明.md          # 中文详细手册
 ├─ 发布说明.md          # 仓库发布范围、隐私处理与同步说明
 ├─ README.md
@@ -123,7 +124,7 @@ python server.py
 └─ VERSION
 ```
 
-源码仓库不跟踪生成的 `娱乐档案.exe`。需要桌面版时，在 Windows 上安装 Rust 工具链与 WebView2 Runtime 后运行：
+源码仓库不跟踪生成的 `娱乐档案.exe`。需要桌面版时，在 Windows 上备好 Python 3.9+、Rust 工具链与 WebView2 Runtime。桌面构建会调用版本校验，优先使用 `PEA_PYTHON` 指定的解释器，其次使用便携 Python 或系统 `python`。
 
 ```powershell
 cargo build --locked --release --manifest-path desktop/Cargo.toml
@@ -209,15 +210,17 @@ python server.py        # 首次运行会自建 data/、backups/、logs/
 
 ## 测试
 
-```
-运行测试.bat
+每节开发完成后和发布前，在项目根目录执行一键检查。需要 Python 3.9+ 和 Node.js 18+。首次运行先用 `python -m pip install -r requirements-test.txt` 安装测试依赖。
+
+```powershell
+python -B check.py
 ```
 
-或 `python -m unittest discover -s tests -v`。完整测试需先执行 `python -m pip install -r requirements-test.txt`；主档案本身不依赖 Pillow，但封面包导出和同步功能需要 Pillow。测试在临时目录里运行，**不会读写你的真实档案**；覆盖损坏保护、原子写入、每日备份与 15 天清理、备份校验/恢复/路径穿越、作品 CRUD、导入导出、撤销、日志脱敏和 HTTP 安全边界。
+命令依次检查版本一致性、Python 编译、后端测试和前端测试，最后汇总各项结果。任一项失败会返回非零退出码。后端测试使用临时档案、独立配置和随机端口。只跑后端可用 `运行测试.bat` 或 `python -m unittest discover -s tests -v`。
 
 ## 版本号
 
-版本号遵循 `主版本.次版本.修订号`（语义化版本）格式，例如 `1.8.0`。它只在根目录 `VERSION` 文件里写一次（允许前导 `v`）。`server.py` 启动时读取它，网页副标题和设置面板显示的就是**本次运行加载的版本**；`/api/bootstrap` 还会返回磁盘上 `VERSION` 的当前值，两者不一致时设置面板会提示"项目目录里的 VERSION 已是 vX，重启程序后才会生效"。
+版本号遵循 `主版本.次版本.修订号`（语义化版本）格式，例如 `1.8.0`。只在根目录 `VERSION` 填写一行三段数字，各段除单独的 0 外禁止前导零，省略 `v` 前缀和预发布、构建后缀。`server.py` 启动时读取它，网页副标题和设置面板显示的就是**本次运行加载的版本**；`/api/bootstrap` 还会返回磁盘上 `VERSION` 的当前值，两者不一致时设置面板会提示"项目目录里的 VERSION 已是 vX，重启程序后才会生效"。
 
 版本递增按改动影响选择：
 
@@ -225,9 +228,16 @@ python server.py        # 首次运行会自建 data/、backups/、logs/
 - **次版本号（第二位）**：新增功能或较大的体验改进，同时保持现有数据和使用方式兼容；递增后修订号归零，例如 `1.7.23` → `1.8.0`。
 - **主版本号（第一位）**：不兼容的重大改动，例如数据格式/核心操作方式需要迁移；递增后其余两位归零，例如 `1.8.0` → `2.0.0`。
 
-数字位没有固定上限，也不需要等修订号累积到某个数才递增次版本。每个版本只选与本次改动级别相符的一位递增。发布时同步把 `web/index.html` 中静态资源查询参数的版本更新到同一个值，确保浏览器刷新缓存；其余版本显示仍从 `VERSION` 读取。
+改好 `VERSION` 后执行同步，再用只读校验命令核对。
 
-所以开发电脑改完版本、同步到使用电脑后，打开网页看一眼副标题或「备份与设置 → 关于与更新」，就知道当前跑的是哪一版（没重启会明确提示）。发版时只改 `VERSION` 一个文件，不再改代码，也不再改 `README` / `CHANGELOG` 开头的版本声明。
+```powershell
+python -B update_release.py sync-version
+python -B update_release.py check-version
+```
+
+同步会更新 `desktop/Cargo.toml`、`desktop/Cargo.lock` 里的应用版本、`desktop/tauri.conf.json` 和 `web/index.html` 每个本地静态资源的 `v` 参数。桌面构建和更新包打包都使用同一套校验，出错时会指出文件、实际值和期望值。
+
+打包器从 `VERSION` 生成外部清单和 ZIP 内的 `pea-update.json`。默认检查 `dist/` 已有产物，同步时会一起重建更新包和清单，保证大小和摘要配套。首次打包或指定其他目录，可用 `python -B update_release.py sync-version --out dist` 直接生成，再用 `python -B update_release.py check-version --out dist` 核对。
 
 ## 更新记录
 

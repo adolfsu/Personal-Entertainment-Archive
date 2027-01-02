@@ -463,13 +463,167 @@ def apply_update(work):
     set_state(root, job, "installed", f"已更新到 v{args['new']}")
 
 
-def build_package(base, out, schema):
-    version = (base / "VERSION").read_text(encoding="utf-8-sig").strip()
-    version_key(version)
-    index = (base / "web" / "index.html").read_text(encoding="utf-8-sig")
-    static_versions = re.findall(r"[?&]v=([0-9]+(?:\.[0-9]+){1,2})(?:[\"'&])", index)
-    if not static_versions or any(value != version for value in static_versions):
-        raise UpdateError("VERSION 与 web/index.html 静态资源版本参数不一致")
+def _root_version(base):
+    value = (base / 'VERSION').read_text(encoding='utf-8-sig').removesuffix('\n')
+    try:
+        version_key(value)
+    except UpdateError:
+        raise UpdateError(f'VERSION 必须是严格三段数字版本（例如 1.2.3，各段禁止前导零），实际为 {value!r}') from None
+    return value
+
+
+def _desktop_version(text, name, version, errors):
+    """仅改应用版本，保留依赖版本、注释、缩进和原有行尾。"""
+    if name == 'desktop/tauri.conf.json':
+        try:
+            config = json.loads(text.lstrip('\ufeff'))
+        except ValueError as exc:
+            raise UpdateError(f'{name} 无效 JSON，{exc}') from None
+        if not isinstance(config, dict) or not isinstance(config.get('version'), str):
+            raise UpdateError(f'{name} 缺少顶层 version 字符串')
+        matches = list(re.finditer(r'"version"\s*:\s*"(?P<value>[^"\\]*)"', text))
+    else:
+        # 兼容 Python 3.9，只定位 [package] 或锁文件中 pea-desktop 的 [[package]]。
+        header = '[package]' if name.endswith('.toml') else '[[package]]'
+        sections = re.finditer(r'(?ms)^' + re.escape(header) + r'[ \t]*\r?\n.*?(?=^\[|\Z)', text)
+        field = re.compile(r'''(?m)^[ \t]*version[ \t]*=[ \t]*(["'])(?P<value>[^"'\r\n]*)\1[ \t]*(?:#.*)?\r?$''')
+        matches = []
+        for section in sections:
+            if header == '[[package]]' and not re.search(r'(?m)^name\s*=\s*"pea-desktop"\s*$', section[0]):
+                continue
+            matches.extend(field.finditer(text, section.start(), section.end()))
+    if len(matches) != 1:
+        raise UpdateError(f'{name} 无法唯一定位应用 version 字段')
+    match = matches[0]
+    if match['value'] != version:
+        errors.append(f"{name} 应用 version 为 {match['value']!r}，应为 {version}")
+    return text[:match.start('value')] + version + text[match.end('value'):]
+
+
+def _static_versions(text, version, errors):
+    # 逐条核对本地静态资源 URL，缺失或格式损坏的 v 也要报告。
+    reference = re.compile(r'''(?i)\b(?:src|href)\s*=\s*(["'])(/static/[^"']+)\1''')
+
+    def rewrite(match):
+        url = match[2]
+        path, fragment, anchor = url.partition('#')
+        resource, _, query = path.partition('?')
+        params = re.split(r'(&amp;|&)', query)
+        positions = [i for i in range(0, len(params), 2) if params[i].partition('=')[0] == 'v']
+        line = text.count('\n', 0, match.start()) + 1
+        location = f'web/index.html:{line} {resource}'
+        if len(positions) > 1:
+            raise UpdateError(f'{location} 存在重复的静态资源版本参数 v')
+        expected = 'v=' + version
+        if positions:
+            index = positions[0]
+            if params[index] == expected:
+                return match[0]
+            current = params[index]
+            params[index] = expected
+            query = ''.join(params)
+        else:
+            current = '缺少 v'
+            query = query + '&' + expected if query else expected
+        errors.append(f'{location} 静态资源版本参数不一致，{current}，应为 {expected}')
+        return match[0].replace(url, resource + '?' + query + fragment + anchor)
+
+    result, count = reference.subn(rewrite, text)
+    if not count:
+        raise UpdateError('web/index.html 缺少 /static/ 静态资源引用')
+    return result
+
+
+def _version_files(base, *, desktop):
+    version = _root_version(base)
+    errors, changes = [], {}
+    names = ['web/index.html']
+    if desktop:
+        names.extend(['desktop/Cargo.toml', 'desktop/Cargo.lock', 'desktop/tauri.conf.json'])
+    for name in names:
+        path = base / name
+        try:
+            original = path.read_bytes().decode('utf-8')
+        except (OSError, UnicodeError) as exc:
+            raise UpdateError(f'无法读取 {name}，{exc}') from None
+        if name == 'web/index.html':
+            updated = _static_versions(original, version, errors)
+        else:
+            updated = _desktop_version(original, name, version, errors)
+        if updated != original:
+            changes[path] = (original.encode('utf-8'), updated.encode('utf-8'))
+    return version, changes, errors
+
+
+def _manifest_versions(out, version, errors):
+    def compare(location, actual):
+        if actual != version:
+            errors.append(f'{location} 版本为 {actual!r}，应为 {version}')
+
+    metadata, package = out / METADATA, out / PACKAGE
+    if not metadata.exists() and not package.exists():
+        return  # 首次打包时两份清单直接来自已校验的 VERSION。
+    try:
+        release = read_json(metadata)
+        compare(metadata, release.get('version') if isinstance(release, dict) else None)
+    except (OSError, ValueError) as exc:
+        raise UpdateError(f'无法读取 {metadata}，{exc}') from None
+    if not package.is_file():
+        errors.append(f'缺少与 {metadata} 配对的 {package}')
+        return
+    try:
+        with zipfile.ZipFile(package) as archive:
+            for name in (METADATA, 'VERSION'):
+                if archive.getinfo(name).file_size > MAX_JSON:
+                    raise UpdateError(f'{package}!{name} 太大')
+            info = json.loads(archive.read(METADATA))
+            compare(f'{package}!{METADATA}', info.get('version') if isinstance(info, dict) else None)
+            value = archive.read('VERSION').decode('utf-8-sig').replace('\r\n', '\n')
+            compare(f'{package}!VERSION', value.removesuffix('\n'))
+    except (OSError, KeyError, ValueError, zipfile.BadZipFile) as exc:
+        raise UpdateError(f'无法读取 {package} 内的 {METADATA} 或 VERSION，{exc}') from None
+
+
+def check_versions(base, out=None, *, desktop=True):
+    version, _, errors = _version_files(base, desktop=desktop)
+    if out is not None:
+        _manifest_versions(out, version, errors)
+    if errors:
+        raise UpdateError('\n'.join(errors))
+    return version
+
+
+def sync_versions(base, out=None):
+    from archive_core import storage
+    from archive_core.schema import LIB_VERSION
+
+    _, changes, _ = _version_files(base, desktop=True)
+    target = out or base / 'dist'
+    refresh = out is not None or (target / METADATA).exists() or (target / PACKAGE).exists()
+    written = []
+    try:
+        for path, (old, new) in changes.items():
+            if path.read_bytes() != old:
+                raise UpdateError(f'{path} 在同步期间发生变化，请重试')
+            with storage.atomic_output(path, log_event=lambda *args: None) as stream:
+                stream.write(new)
+            written.append(path)
+        # 清单和 ZIP 大小、摘要绑定，已有产物须一起重新生成。
+        if refresh:
+            build_package(base, target, LIB_VERSION, refresh=True)
+        return check_versions(base, target)
+    except Exception:
+        for path in reversed(written):
+            old, new = changes[path]
+            if path.read_bytes() == new:
+                with storage.atomic_output(path, log_event=lambda *args: None) as stream:
+                    stream.write(old)
+        raise
+
+
+def build_package(base, out, schema, *, refresh=False):
+    # 兼容只含后端与网页的程序副本。源码构建同时核对桌面版本。
+    version = check_versions(base, None if refresh else out, desktop=(base / 'desktop').exists())
     manifest = {"format": FORMAT, "version": version, "archiveSchema": schema}
     out.mkdir(parents=True, exist_ok=True)
     package = out / PACKAGE
@@ -501,24 +655,52 @@ def build_package(base, out, schema):
                        notes=current.partition("\n")[2].strip()[:3000])
         unpack_package(candidate, temp / "verify", validate_release(release))
         write_json(temp / METADATA, release)
+        # 清单被占用时恢复上一份 ZIP，使后续校验和重试仍有完整的一对文件。
+        previous = temp / 'previous.zip'
+        if package.exists():
+            shutil.copyfile(package, previous)
         os.replace(candidate, package)
-        os.replace(temp / METADATA, out / METADATA)
+        try:
+            os.replace(temp / METADATA, out / METADATA)
+        except OSError:
+            if previous.exists():
+                os.replace(previous, package)
+            else:
+                package.unlink()
+            raise
     return out
 
 
 def main():
+    if sys.platform == 'win32':
+        for stream in (sys.stdout, sys.stderr):
+            if stream is not None and not stream.isatty() and hasattr(stream, 'reconfigure'):
+                stream.reconfigure(encoding='utf-8')
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     build = commands.add_parser("build")
     build.add_argument("--out", type=Path, required=True)
+    for action in ("sync-version", "check-version"):
+        commands.add_parser(action).add_argument("--out", type=Path)
     commands.add_parser("apply")
     args = parser.parse_args()
     here = Path(__file__).resolve().parent
     if args.command == "apply":
         apply_update(here)
-    else:
-        from server import LIB_VERSION
-        print(build_package(here, args.out.resolve(), LIB_VERSION))
+        return
+    out = args.out.resolve() if args.out else None
+    try:
+        if args.command == "sync-version":
+            print("版本同步完成", sync_versions(here, out))
+        elif args.command == "check-version":
+            if out is not None and not (out / METADATA).is_file():
+                raise UpdateError(f"指定目录缺少更新清单 {out / METADATA}")
+            print("版本一致", check_versions(here, out or here / "dist"))
+        else:
+            from archive_core.schema import LIB_VERSION
+            print(build_package(here, out, LIB_VERSION))
+    except (UpdateError, OSError, UnicodeError) as exc:
+        parser.exit(1, f"{exc}\n")
 
 
 if __name__ == "__main__":
