@@ -96,10 +96,16 @@ with tempfile.TemporaryDirectory(prefix='grdag-phase1-ui-') as temporary, isolat
                                                date='2026-01-03', status='active', content='开卷'),
                                           dict(op='set_rating', targetClientWorkKey='cw_book', score=8.5)])).encode()
         name = 'operation_bundle_20261223_120000_000001_' + hashlib.sha256(raw).hexdigest()[:12] + '.json'
+        exchange = Path(temporary) / 'test-exchange'
+        inbox = exchange / 'from-assistant'
+        outbox = exchange / 'from-local'
+        inbox.mkdir(parents=True)
+        (outbox / 'covers').mkdir(parents=True)
+        (inbox / name).write_bytes(raw)
         jianguoyun.Client.ensure = Mock()
-        jianguoyun.Client.list_bundles = Mock(return_value=[name])
-        jianguoyun.Client.download = Mock(return_value=raw)
-        jianguoyun.Client.upload = Mock()
+        jianguoyun.Client.list_bundles = Mock(side_effect=lambda: sorted(p.name for p in inbox.glob('*.json')))
+        jianguoyun.Client.download = Mock(side_effect=lambda filename: (inbox / filename).read_bytes())
+        jianguoyun.Client.upload = Mock(side_effect=lambda filename, data: (outbox / filename).write_bytes(data))
     httpd = server.ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
     print('http://127.0.0.1:'+str(httpd.server_port)+'/static/phase1-browser.html', flush=True)
     serve(httpd)

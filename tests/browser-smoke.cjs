@@ -31,7 +31,7 @@ async function runFixture(browser, name, check) {
   try {
     const {value: url} = await firstLine;
     assert.ok(url, `${name} fixture failed to start`);
-    if (check === checkWorkUI || check === checkSettingsUI) {
+    if (check === checkWorkUI || check === checkSettingsUI || check === checkExchange) {
       const origin = new URL(url).origin;
       await page.context().route('**/*', route => {
         if (new URL(route.request().url()).origin === origin) return route.continue();
@@ -1210,7 +1210,7 @@ async function checkExchange(page, url) {
   await page.goto(origin);
   await page.click('#menuBtn');
   await settingsTab(page, 'backup');
-  await page.click('#davSync');
+  assert.equal(await page.locator('#settingsModal #davSync').count(), 0);
   await page.waitForSelector('#davUrl:visible');
   assert.equal(await page.inputValue('#davFolder'), 'PEA-Exchange');
   await page.fill('#davUrl', 'https://dav.invalid/dav/');
@@ -1220,20 +1220,54 @@ async function checkExchange(page, url) {
   await page.locator('#davConfigStatus').getByText('连接成功').waitFor();
   await page.click('#davSave');
   await page.waitForFunction(() => document.querySelector('#davPassword').value === '');
+  let checks = 0;
+  page.on('request', request => { if (request.url().endsWith('/api/exchange/check')) checks++; });
   await page.reload();
-  await page.waitForSelector('#menuBtn.muse-pending');
+  await page.waitForSelector('#exchangeModal.show .exchange-card');
+  assert.equal(await page.textContent('#syncEntryBadge'), '1');
+  assert.equal(await page.locator('.exchange-card').count(), 1);
+  assert.equal(await page.locator('.exchange-card details[open]').count(), 0);
+  assert.equal(await page.locator('.exchange-poster img').count(), 0);
+  const message = await page.textContent('#exchangeReview');
+  for (const text of ['cw_book', '交换样书', '开卷', '未评分 → 8.5', '追加经历 1', '改评分 1']) assert.ok(message.includes(text));
   assert.equal((await read()).works.length, 0);
-  await page.click('#menuBtn');
-  await settingsTab(page, 'backup');
-  await page.click('#davSync');
-  await page.waitForSelector('#confirmModal.show');
-  const message = await page.textContent('#confirmMessage');
-  for (const text of ['cw_book', '交换样书', '开卷', '8.5']) assert.ok(message.includes(text));
-  await page.click('#confirmCancel');
+  const cancelled = page.waitForResponse(r => r.url().endsWith('/api/assistant/cancel'));
+  await page.click('#exchangeClose2');
+  assert.ok((await cancelled).ok());
   assert.equal((await read()).works.length, 0);
-  await page.click('#davSync');
-  await page.click('#confirmOk');
+  assert.ok(await page.isVisible('#syncEntryBtn.has-pending #syncEntryBadge'));
+  await page.click('#syncEntryBtn');
+  await page.waitForSelector('.exchange-card');
+  assert.equal(checks, 1);
+  const escaped = page.waitForResponse(r => r.url().endsWith('/api/assistant/cancel'));
+  await page.keyboard.press('Escape');
+  await page.waitForSelector('#exchangeModal', {state:'hidden'});
+  assert.ok((await escaped).ok());
+  // 首次预览仍在等待时暂缓并重开，迟到的预览只能取消，不能替换新的确认目标。
+  let releasePreview;
+  const held = new Promise(resolve => { releasePreview = resolve; });
+  await page.route('**/api/exchange/preview', async route => {
+    const response = await route.fetch();
+    await held;
+    await route.fulfill({response});
+  }, {times:1});
+  const waiting = page.waitForRequest(r => r.url().endsWith('/api/exchange/preview'));
+  await page.reload();
+  await waiting;
+  const lateCancel = page.waitForResponse(r => r.url().endsWith('/api/assistant/cancel'));
+  try {
+    await page.click('#exchangeClose2');
+    await page.click('#syncEntryBtn');
+    await page.waitForSelector('.exchange-card');
+  } finally {
+    releasePreview();
+  }
+  assert.ok((await lateCancel).ok());
+  assert.equal(checks, 2);
+  await page.click('#exchangeApply');
   await page.waitForSelector('#museResult:visible');
+  assert.match(await page.textContent('#museStatus'), /入库 3 项/);
+  assert.equal(await page.isVisible('#syncEntryBadge'), false);
   const work = (await read()).works[0];
   assert.deepEqual([work.title, work.experiences[0].content, work.rating], ['交换样书','开卷',8.5]);
   await page.click('#davSync');
@@ -1248,7 +1282,10 @@ async function checkExchange(page, url) {
     operations:[{op:'set_rating', targetWorkId:work.id, score:9}]};
   const file = {name:'v1.json', mimeType:'application/json', buffer:Buffer.from('\ufeff' + JSON.stringify(old) + '\r\n')};
   await page.setInputFiles('#museFile', file);
-  await page.click('#confirmOk');
+  await page.waitForSelector('.exchange-card');
+  assert.match(await page.textContent('.exchange-counts'), /8.5 → 9/);
+  await page.click('#exchangeApply');
+  await page.waitForSelector('#museResult:visible');
   await page.waitForFunction(() => !document.querySelector('#museFile').disabled);
   assert.equal((await read()).works[0].rating, 9);
   await page.setInputFiles('#museFile', file);
@@ -1257,12 +1294,40 @@ async function checkExchange(page, url) {
   await page.click('#museResult');
   const hash = require('node:crypto').createHash('sha256').update(file.buffer).digest('hex').slice(0,12);
   assert.equal((await receipt).suggestedFilename(), 'operation_result_' + hash + '.json');
-  console.log('PASS：模拟坚果云设置、启动提示、取消、整包确认、封面包、v1 文件与原始字节去重');
+  const conflict = {...old, protocolVersion:2, operations:[
+    {op:'set_rating',targetWorkId:work.id,score:9.5},
+    {op:'set_rating',targetWorkId:work.id,score:8},
+    {op:'append_experience',targetWorkId:work.id,date:'2026-01-03',status:'active',content:'开卷'},
+    {op:'replace_cover',targetWorkId:work.id,coverUrl:'https://images.example.org/book.png'},
+  ]};
+  await page.setInputFiles('#museFile', {...file, buffer:Buffer.from(JSON.stringify(conflict))});
+  await page.getByRole('button', {name:'按当前版本重新预览'}).click();
+  await page.waitForSelector('.exchange-card.needs-review');
+  assert.equal(await page.locator('.exchange-card img').count(), 0);
+  assert.ok(await page.isDisabled('#exchangeApply'));
+  assert.match(await page.textContent('.exchange-card'), /冲突项将跳过/);
+  assert.match(await page.textContent('.exchange-counts'), /改评分 2 · 跳过 1/);
+  assert.match(await page.textContent('.exchange-counts'), /追加经历 1 · 跳过 1/);
+  await page.check('.exchange-verify input');
+  assert.ok(await page.isEnabled('#exchangeApply'));
+  await page.click('#exchangeClose2');
+  assert.equal((await read()).works[0].rating, 9);
+  const checked = page.waitForResponse(r => r.url().endsWith('/api/exchange/check'));
+  await page.reload();
+  assert.ok((await checked).ok());
+  await page.waitForFunction(() => !document.querySelector('#davSync').disabled);
+  assert.equal(await page.isVisible('#exchangeModal'), false);
+  console.log('PASS：隔离坚果云、启动检查与空包静默、暂缓重开、整包入库、封面包、文件去重、版本与评分冲突');
 }
 
 async function checkBackup(page, url) {
   const origin = new URL(url).origin;
-  const create = title => page.request.post(origin + '/api/works', {data:{title, category:'book'}});
+  const create = async title => {
+    const response = await page.request.post(origin + '/api/works', {
+      headers:{Origin:origin}, data:{title, category:'book'},
+    });
+    assert.ok(response.ok(), '创建备份测试作品失败，HTTP ' + response.status());
+  };
   await create('备份时的作品');
   await page.goto(origin);
   await page.waitForFunction(() => document.querySelector('#sidebarArchiveSummary').textContent.trim());

@@ -84,6 +84,9 @@ try{
     <div class="search-dropdown" id="searchDropdown" role="listbox" aria-label="快速搜索结果" hidden></div>
   </div>
   <div class="topbar-actions">
+    <button class="btn sync-entry-btn" id="syncEntryBtn" title="打开坚果云同步" aria-label="打开坚果云同步">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 18a4 4 0 1 1 1.1-7.85A5.5 5.5 0 0 1 18.5 12H19a3 3 0 0 1 0 6H7Z"/><path d="M12 10v7m-3-3 3 3 3-3"/></svg><span>同步</span><b class="sync-entry-badge" id="syncEntryBadge" hidden></b>
+    </button>
     <button class="btn btn-primary" id="addBtn"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg><span>添加作品</span></button>
     <button class="icon-btn" id="randomWorkBtn" title="随机探索" aria-label="随机探索"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h3c4 0 7 12 11 12h4m-4-4 4 4-4 4M3 18h3c1.5 0 3-2 4-4m4-4c1-2 2-4 4-4h3m-4-4 4 4-4 4"/></svg></button>
   </div>
@@ -202,6 +205,21 @@ try{
     <div class="modal-foot">
       <button class="btn" id="settingsClose2">关闭</button>
       <button class="btn btn-primary" id="saveSettings">保存设置</button>
+    </div>
+  </div>
+</div>
+
+<div class="modal exchange-modal" id="exchangeModal" role="dialog" aria-modal="true" aria-labelledby="exchangeTitle" aria-hidden="true">
+  <div class="modal-box exchange-modal-box">
+    <div class="modal-head">
+      <div><h2 id="exchangeTitle">坚果云同步</h2><p id="exchangeSubtitle" class="modal-subtitle">检查操作包、交换镜像和封面</p></div>
+      <button class="icon-btn" id="exchangeClose" style="margin-left:auto" aria-label="关闭坚果云同步"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+    </div>
+    <div class="modal-body" id="exchangeBody"></div>
+    <div class="modal-foot">
+      <button class="btn btn-ghost" id="exchangeBack" hidden>同步选项</button>
+      <button class="btn" id="exchangeClose2">关闭</button>
+      <button class="btn btn-primary" id="exchangeApply" hidden>确认入库</button>
     </div>
   </div>
 </div>

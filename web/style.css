@@ -1196,16 +1196,70 @@ html[data-mode="light"] .modal-box{
 .media-cleanup li{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:start;gap:8px;padding:5px 0;border-bottom:1px solid var(--lenso-separator);font-size:11px}
 .media-cleanup li>span{white-space:nowrap}
 .update-notes{max-height:150px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere}
-.sidebar-settings.muse-pending{position:relative}
-.sidebar-settings.muse-pending::after{content:"";position:absolute;right:3px;top:3px;width:8px;height:8px;background:var(--lenso-tint);border-radius:50%}
-#davQueue{min-width:0;max-width:100%;flex:1 1 220px;text-overflow:ellipsis}
+/* 顶栏同步与 Muse 入库预览 */
+.sync-entry-btn{position:relative}
+.sync-entry-btn.has-pending{color:var(--lenso-tint-text);background:color-mix(in srgb,var(--lenso-tint) 12%,transparent)}
+.sync-entry-badge{border-radius:12px;min-width:19px;padding:0 5px;background:var(--lenso-tint);color:var(--lenso-label-on-tint);font:600 11px/19px var(--lenso-font-ui)}
+#exchangeModal [hidden],#syncEntryBadge[hidden]{display:none}
 #davFields input{width:100%;min-width:0}
-#davStatus,#coverPackStatus{overflow-wrap:anywhere}
-.muse-cover-compare{display:flex;align-items:center;justify-content:center;gap:10px;margin:8px 0 12px;padding:8px;border:1px solid var(--lenso-separator);border-radius:10px;background:var(--lenso-background-secondary)}
-.muse-cover-compare>div{display:flex;flex-direction:column;align-items:center;gap:4px;min-width:88px;font-size:11px;color:var(--lenso-label-secondary)}
-.muse-cover-compare img{display:block;width:72px;height:100px;object-fit:contain;border-radius:5px;background:var(--lenso-background-tertiary)}
-.muse-cover-compare strong{font-size:18px;color:var(--lenso-label-secondary)}
-.muse-preview-text{margin:0;white-space:pre-wrap;font:inherit;max-height:240px;overflow:auto}
+.exchange-modal-box{width:min(700px,100%);color:var(--lenso-label-primary)}
+.exchange-modal .modal-head{flex-wrap:nowrap}
+.exchange-modal .modal-subtitle,.exchange-modal .tip{margin:5px 0 0;font-size:13px;line-height:1.6;color:var(--lenso-label-secondary)}
+#exchangeBody{min-height:0;overflow-wrap:anywhere;overscroll-behavior:contain}
+#exchangeBack{margin-right:auto}
+#exchangeApply{min-width:112px}
+.exchange-modal h3{margin:0;font-size:16px;font-weight:600;line-height:1.5}
+.exchange-state,.exchange-pending-bar,.exchange-main-actions,.exchange-heading,.exchange-counts,.exchange-totals{
+  display:flex;gap:8px;flex-wrap:wrap;align-items:center
+}
+.exchange-state{justify-content:space-between;gap:16px}
+.exchange-state>div{flex:1 1 240px}
+.exchange-main-actions,.exchange-cover-actions{border-top:1px solid var(--lenso-separator);margin-top:18px;padding-top:18px}
+.exchange-main-actions .settings-upload{position:relative;cursor:pointer}
+.exchange-main-actions .settings-upload input{position:absolute;inset:0;width:100%;height:100%;opacity:0;cursor:pointer}
+.exchange-main-actions .settings-upload:focus-within,.exchange-card summary:focus-visible{outline:2px solid var(--lenso-focus-ring);outline-offset:2px}
+.exchange-cover-actions h3{margin-bottom:10px}
+.exchange-pending-bar{font-size:13px;margin-bottom:16px}
+#davQueue{min-width:0;max-width:100%;flex:1 1 220px;text-overflow:ellipsis}
+#exchangeReview{display:grid;gap:12px}
+.exchange-card,#museStatus{
+  padding:15px;border-radius:16px;border:1px solid var(--lenso-separator);
+  background:var(--lenso-background-grouped-secondary);font-size:13px;line-height:1.6
+}
+.exchange-card{display:grid;grid-template-columns:70px minmax(0,1fr);gap:16px}
+.exchange-poster{
+  position:relative;aspect-ratio:2/3;align-self:start;border-radius:8px;overflow:hidden;
+  display:grid;place-items:center;font-size:28px;font-weight:600;color:var(--lenso-tint-text);
+  background:linear-gradient(145deg,color-mix(in srgb,var(--lenso-tint) 20%,transparent),var(--lenso-fill-quaternary));
+  box-shadow:inset 0 0 0 1px var(--lenso-separator)
+}
+.exchange-poster img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
+.exchange-heading{align-items:baseline;gap:2px 12px}
+.exchange-heading small{color:var(--lenso-label-secondary);font-size:12px}
+.exchange-counts{margin:9px 0;gap:6px;font-variant-numeric:tabular-nums}
+.exchange-counts span,.exchange-counts b{padding:3px 9px;border-radius:7px;background:var(--lenso-fill-quaternary);font-size:12px}
+.exchange-counts b{background:color-mix(in srgb,var(--lenso-tint) 10%,transparent);color:var(--lenso-tint-text)}
+.exchange-card summary{width:fit-content;color:var(--lenso-tint-text);cursor:pointer;padding:3px 0}
+.exchange-card ol{padding:0;list-style:none;margin:0;color:var(--lenso-label-secondary)}
+.exchange-card li{margin-top:8px;border-top:1px solid var(--lenso-separator);padding-top:8px;white-space:pre-wrap}
+.exchange-card li strong{color:var(--lenso-label-primary)}
+.exchange-card.needs-review{border-color:color-mix(in srgb,var(--lenso-system-orange) 65%,transparent)}
+.exchange-warning{display:block;font-weight:600;color:color-mix(in srgb,var(--lenso-system-orange) 68%,var(--lenso-label-primary))}
+.exchange-verify{display:flex;gap:7px;align-items:center;margin:6px 0;cursor:pointer}
+.exchange-verify input{accent-color:var(--lenso-tint);width:16px;height:16px;margin:0}
+#museStatus{margin-bottom:18px}
+#museStatus p{margin:4px 0 0;color:var(--lenso-label-secondary)}
+.exchange-totals{font-size:15px;gap:16px;margin:8px 0}
+.exchange-totals strong{color:var(--lenso-tint-text)}
+@media(max-width:560px){
+  .app-shell .topbar .sync-entry-btn{height:34px;padding:0 9px;gap:4px}
+  .app-shell .topbar .sync-entry-btn svg{display:none}
+  .exchange-card{grid-template-columns:50px minmax(0,1fr);gap:10px;padding:12px}
+  .exchange-modal .modal-foot{flex-wrap:wrap;gap:6px;padding:12px}
+  .exchange-modal .modal-foot .btn{min-width:0;padding:0 10px}
+  .exchange-modal .modal-body{padding:12px}
+  .exchange-heading h3{width:100%}
+}
 .source-settings{margin:18px 0;padding:0 14px;border-radius:16px;background:var(--lenso-fill-quaternary);overflow-wrap:anywhere}
 .source-settings summary{cursor:pointer;font-size:13px;line-height:1.55;padding:10px 0}
 .source-settings>summary{font-weight:600;color:var(--lenso-label-primary);padding:14px 0}

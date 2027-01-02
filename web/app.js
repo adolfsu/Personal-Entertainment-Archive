@@ -164,6 +164,25 @@ const {
 const { openSettings, closeSettings, bindSettings } = ArchiveV2.settings;
 const backupManager = ArchiveV2.backupManager.create({
   api, el, elAll, esc, toast, confirmDialog, closeSettings,
+  findWork, seriesById, getWorks: () => S.works, catLabel, statusLabel,
+  openModal() {
+    if (modalIsOpen("#exchangeModal")) return true;
+    if (activeOverlayRoot()) return false;
+    rememberOverlayFocus();
+    setModalState("#exchangeModal", true);
+    focusAfterRender("#exchangeClose");
+    return true;
+  },
+  closeModal() {
+    if (!modalIsOpen("#exchangeModal")) return;
+    setModalState("#exchangeModal", false);
+    restoreOverlayFocus();
+  },
+  openSettings() {
+    openSettings();
+    el("#settingsTab-backup").click();
+    requestAnimationFrame(() => el("#davUrl")?.focus());
+  },
   getBackups: () => S.backups,
   setBackups: backups => { S.backups = backups; },
 });
@@ -1376,7 +1395,7 @@ function overlayFocusItems(root) {
       x.getClientRects().length && getComputedStyle(x).visibility !== 'hidden');
 }
 function activeOverlayRoot() {
-  for (const sel of ["#confirmModal", "#experienceModal", "#addModal", "#seriesModal", "#settingsModal", "#hiddenWorksModal", "#musicModal"]) {
+  for (const sel of ["#confirmModal", "#exchangeModal", "#experienceModal", "#addModal", "#seriesModal", "#settingsModal", "#hiddenWorksModal", "#musicModal"]) {
     if (modalIsOpen(sel)) return el(`${sel} .modal-box`);
   }
   if (el("#seriesManager")?.classList.contains("show")) return el("#seriesManager");
@@ -1592,6 +1611,7 @@ function bindGlobal() {
     }
     if (e.key === "Escape") {
       if (el("#confirmModal")?.classList.contains("show")) closeConfirmDialog(false);
+      else if (modalIsOpen("#exchangeModal")) backupManager.exchange.close();
       else if (modalIsOpen("#experienceModal")) closeExperienceEditor();
       else if (el("#addModal").classList.contains("show")) closeAdd();
       else if (el("#seriesModal").classList.contains("show")) closeSeriesModal();
