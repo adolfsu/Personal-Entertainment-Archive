@@ -365,9 +365,13 @@ def _cinemeta_poster(tt, timeout=8, *, _download_image, _image_size):
     """下载并校验 Cinemeta 海报；original 失败时回退 large。返回实际尺寸。"""
     for label in ("original", "large"):
         url = f"{CINEMETA_IMAGE_BASE}/poster/{label}/{tt}/img"
-        body = _download_image(url, referer=f"{CINEMETA_BASE}/", timeout=timeout, want_proxy=False)
-        if not body:
-            body = _download_image(url, referer=f"{CINEMETA_BASE}/", timeout=timeout, want_proxy=True)
+        for proxy in (False, True):
+            try:
+                body = _download_image(url, referer=f"{CINEMETA_BASE}/", timeout=timeout, want_proxy=proxy)
+            except ValueError:
+                body = None
+            if body:
+                break
         if not body:
             continue
         size = _image_size(body)

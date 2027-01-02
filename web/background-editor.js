@@ -17,12 +17,21 @@
     }
     return files;
   }
+  function imageHeaders(file) {
+    const headers = {'Content-Type': file.type || 'application/octet-stream'};
+    const extension = file.name?.match(/\.[^.]+$/)?.[0];
+    if (extension) {
+      if (!/^\.(png|jpe?g|webp|gif)$/i.test(extension)) throw Error('图片扩展名不受支持');
+      headers['X-Image-Extension'] = extension.toLowerCase();
+    }
+    return headers;
+  }
   async function uploadImage(file) {
     if ((file.type && !imageTypes.test(file.type)) || !file.size || file.size > 20 * 1024 * 1024) {
       throw Error('仅支持 20 MB 内的 PNG、JPEG、WebP 或 GIF 图片。');
     }
     const response = await fetch('/api/backgrounds/local', {
-      method:'POST', headers:{'Content-Type':'application/octet-stream'}, body:file, signal:AbortSignal.timeout(45000),
+      method:'POST', headers:imageHeaders(file), body:file, signal:AbortSignal.timeout(45000),
     });
     const result = await response.json();
     if (!response.ok || !result.ok) throw Error(result.error || '图片保存失败');
@@ -199,5 +208,5 @@
     if (list.length > 20) throw Error('沉浸背景最多添加 20 张图片');
     return list;
   }
-  globalThis.ArchiveV2 = Object.assign(globalThis.ArchiveV2 || {}, {backgroundEditor:{form,bind,read,images,reorder,uploadImage,pastedFiles,clipboardFiles}});
+  globalThis.ArchiveV2 = Object.assign(globalThis.ArchiveV2 || {}, {backgroundEditor:{form,bind,read,images,reorder,imageHeaders,uploadImage,pastedFiles,clipboardFiles}});
 })();

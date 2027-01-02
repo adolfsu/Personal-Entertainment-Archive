@@ -37,6 +37,7 @@ import webbrowser
 import zipfile
 import zlib
 from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 from datetime import datetime, timedelta
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
@@ -45,7 +46,8 @@ from urllib.parse import parse_qs, quote, unquote, urljoin, urlparse
 from urllib.request import Request, build_opener, ProxyHandler
 
 import update_release
-from archive_core.http_api import ArchiveRequestHandler
+from archive_core.http_api import ArchiveRequestHandler, ImageFailure
+from archive_core.exchange_reports import IMAGE_ERRORS
 from archive_core import cover_pack, exchange_reports, exchange_sync
 from archive_core import assistant_exchange, backup, catalog, douban_game, provenance, source_health, sources, storage, tmdb_api
 from archive_core.sources import (
@@ -557,12 +559,6 @@ _proxy_settings = None
 PROXY_CACHE_TTL = 600
 PROXY_NEGATIVE_TTL = 30
 PROXY_PORTS = ["7897", "7890", "10808", "1080", "8888", "10809", "2080", "8118"]
-IMAGE_HOST_SUFFIXES = (
-    "bgm.tv", "doubanio.com", "douban.com", "steamstatic.com",
-    "steamcdn-a.akamaihd.net", "hdslb.com", "biliimg.com", "qq.com",
-    "hongguoduanju.com", "douyinpic.com", "byteimg.com", "metahub.space",
-    "tmdb.org", "themoviedb.org", "kuangxiangit.com", "ciweimao.com",
-)
 
 
 def _bgm_probe(proxy_url, timeout=3):
@@ -828,28 +824,16 @@ def image_proxy_url(url):
     return "/api/img?url=" + quote(url, safe="")
 
 
-def _is_image_url_allowed(url):
-    try:
-        u = urlparse(url)
-    except Exception:
-        return False
-    if u.scheme not in ("http", "https") or not u.hostname:
-        return False
-    host = u.hostname.lower()
-    return any(host == s or host.endswith("." + s) for s in IMAGE_HOST_SUFFIXES)
-
-
-def _image_ext(body, url):
-    if body[:4] == b"\x89PNG":
+def _image_ext(body):
+    if body.startswith(b"\x89PNG\r\n\x1a\n"):
         return ".png"
-    if body[:4] == b"RIFF":
+    if body.startswith(b"RIFF") and body[8:12] == b"WEBP":
         return ".webp"
-    if body[:2] == b"\xff\xd8":
+    if body.startswith(b"\xff\xd8\xff"):
         return ".jpg"
     if body[:6] in (b"GIF87a", b"GIF89a"):
         return ".gif"
-    ext = os.path.splitext(urlparse(url).path)[1].lower()
-    return ext if ext in (".jpg", ".jpeg", ".png", ".webp", ".gif") else ".jpg"
+    return ""
 
 
 def _image_size(body):
@@ -912,11 +896,154 @@ _public_image_slots = threading.BoundedSemaphore(4)
 _IMAGE_MIME = {'.jpg': 'image/jpeg', '.png': 'image/png', '.webp': 'image/webp', '.gif': 'image/gif'}
 
 
-class ImageFailure(ValueError):
-    """可向用户展示的下载错误，不附带请求内容。"""
-    def __init__(self, message, *, allow_resize=False):
-        super().__init__(message)
-        self.allow_resize = allow_resize
+_cover_failures = ContextVar('cover_failures', default=None)
+
+
+def _check_extension(ext, declared, *, local=False):
+    declared = declared.lower()
+    if declared == '.jpeg':
+        declared = '.jpg'
+    # 动态图床可以没有扩展名，或使用 .php 等路由。只把图片后缀视为格式声明。
+    is_image = declared in _IMAGE_MIME or declared in ('.svg', '.avif', '.bmp', '.ico', '.tiff')
+    if declared and (local or is_image) and declared != ext:
+        raise ImageFailure(IMAGE_ERRORS['extension'])
+
+
+def _verify_png_pixels(body, size):
+    """无 Pillow 时按扫描行计算数据长度，流式解压，避免分配整张位图。"""
+    width, height = size
+    depth, color, compression, filtering, interlace = body[24:29]
+    channels = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}.get(color)
+    if (not channels or depth not in (1, 2, 4, 8, 16) or compression or filtering or interlace > 1
+            or (color == 3 and depth == 16) or (channels > 1 and depth < 8)):
+        raise ImageFailure(IMAGE_ERRORS['damaged'])
+    # Adam7 各遍分别有独立的扫描行和滤波字节。
+    passes = [(0, 0, 1, 1)]
+    if interlace:
+        passes = [(0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4),
+                  (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2)]
+    remaining = 0
+    for x, y, dx, dy in passes:
+        cols = (width - x + dx - 1) // dx
+        rows = (height - y + dy - 1) // dy
+        if cols and rows:
+            remaining += rows * (1 + (cols * channels * depth + 7) // 8)
+    stream = zlib.decompressobj()
+    offset = 8
+    try:
+        while offset < len(body):
+            length = int.from_bytes(body[offset:offset + 4], 'big')
+            if body[offset + 4:offset + 8] == b'IDAT':
+                data = memoryview(body)[offset + 8:offset + 8 + length]
+                while data:
+                    remaining -= len(stream.decompress(data, 65536))
+                    if remaining < 0 or stream.unused_data:
+                        raise ImageFailure(IMAGE_ERRORS['damaged'])
+                    data = stream.unconsumed_tail
+            offset += 12 + length
+    except zlib.error:
+        raise ImageFailure(IMAGE_ERRORS['damaged']) from None
+    if not stream.eof or remaining:
+        raise ImageFailure(IMAGE_ERRORS['damaged'])
+
+
+def _complete_image(body, ext):
+    """便携标准库环境也要核对容器结构，拒绝仅有尺寸头的文件。"""
+    if ext == '.png':
+        if body[8:16] != b'\0\0\0\rIHDR':
+            return False
+        offset, pixels = 8, False
+        while offset + 12 <= len(body):
+            length = int.from_bytes(body[offset:offset + 4], 'big')
+            kind = body[offset + 4:offset + 8]
+            end = offset + 8 + length
+            if end + 4 > len(body):
+                return False
+            expected_crc = int.from_bytes(body[end:end + 4], 'big')
+            if zlib.crc32(memoryview(body)[offset + 4:end]) != expected_crc:
+                return False
+            if kind == b'IDAT' and length:
+                pixels = True
+            if kind == b'IEND':
+                return pixels and length == 0 and end + 4 == len(body)
+            offset = end + 4
+        return False
+    if ext == '.jpg':
+        # 逐段抵达实际扫描数据，避免把元数据中的字节误认成图像。
+        offset = 2
+        while offset + 4 <= len(body) and body[offset] == 0xff:
+            marker = body[offset + 1]
+            if marker == 0xff:
+                offset += 1
+                continue
+            length = int.from_bytes(body[offset + 2:offset + 4], 'big')
+            if length < 2:
+                return False
+            if marker == 0xda:
+                return (length >= 8 and offset + 2 + length < len(body) - 2
+                        and body.rstrip(b'\0\r\n ').endswith(b'\xff\xd9'))
+            offset += length + 2
+        return False
+    if ext == '.gif':
+        return body.endswith(b'\x00;') and gif_frame_status(body) in ('', '动图')
+    if int.from_bytes(body[4:8], 'little') != len(body) - 8:
+        return False
+    offset = 12
+    while offset + 8 <= len(body):
+        kind = body[offset:offset + 4]
+        length = int.from_bytes(body[offset + 4:offset + 8], 'little')
+        offset += 8
+        if offset + length > len(body):
+            return False
+        if kind == b'VP8 ':
+            return length > 10 and body[offset + 3:offset + 6] == b'\x9d\x01\x2a'
+        if kind == b'VP8L':
+            return length > 5 and body[offset] == 0x2f
+        if kind == b'ANMF':
+            return length > 24 and body[offset + 16:offset + 20] in (b'VP8 ', b'VP8L', b'ALPH')
+        offset += length + (length & 1)
+    return False
+
+
+def validate_image(body, *, mime=None, extension='', urls=()):
+    """外部图片统一入口。远端必须声明 MIME，本地无类型的二进制上传按内容判断。"""
+    if not body:
+        raise ImageFailure(IMAGE_ERRORS['empty'])
+    if len(body) > BACKGROUND_IMAGE_LIMIT:
+        raise ImageFailure(IMAGE_ERRORS['limit'], allow_resize=True)
+    ext = _image_ext(body)
+    if mime is not None and mime not in _IMAGE_MIME.values():
+        raise ImageFailure(IMAGE_ERRORS['mime'])
+    if not ext:
+        raise ImageFailure(IMAGE_ERRORS['format'])
+    if mime and _IMAGE_MIME[ext] != mime:
+        raise ImageFailure(IMAGE_ERRORS['mismatch'])
+    _check_extension(ext, extension, local=True)
+    for url in urls:
+        _check_extension(ext, os.path.splitext(unquote(urlparse(url).path))[1])
+    size = _image_size(body)
+    if not size:
+        raise ImageFailure(IMAGE_ERRORS['damaged'])
+    if size[0] * size[1] > 50_000_000:
+        raise ImageFailure(IMAGE_ERRORS['pixels'])
+    if not _complete_image(body, ext):
+        raise ImageFailure(IMAGE_ERRORS['damaged'])
+    try:
+        from PIL import Image
+    except ImportError:
+        if ext == '.png':
+            _verify_png_pixels(body, size)
+        return ext, size
+    # 有 Pillow 时进一步解码首帧，限定解码器并交叉核对容器尺寸。
+    try:
+        fmt = _IMAGE_MIME[ext].split('/')[1].upper()
+        with Image.open(io.BytesIO(body), formats=(fmt,)) as image:
+            if image.size != size:
+                raise ValueError
+            image.load()
+    except Exception:
+        raise ImageFailure(IMAGE_ERRORS['damaged']) from None
+    return ext, size
 
 
 def _remaining(deadline):
@@ -929,8 +1056,8 @@ def _remaining(deadline):
 _TMDB_IMAGE_HOSTS = ('image.tmdb.org', 'media.themoviedb.org')
 
 
-def _public_connection(parts, deadline):
-    # 仅允许固定 TMDB 图片域名使用既有代理，不能由操作包指定代理或隧道目标。
+def _public_connection(parts, deadline, proxy_url=None):
+    # 助手包只对固定 TMDB 图片域名使用代理；站点适配器可使用本机既有代理。
     host = parts.hostname
     secure = parts.scheme == 'https'
     port = 443 if secure else 80
@@ -940,6 +1067,11 @@ def _public_connection(parts, deadline):
             route, proxy = tmdb_api._connection_route(host, tmdb_proxy)
         except tmdb_api.TMDBError:
             raise ImageFailure('TMDB 图片代理配置无效，请检查系统或 PEA 代理') from None
+    elif secure and proxy_url:
+        route = 'manual'
+        parsed = urlparse(proxy_url)
+        if parsed.scheme == 'http' and parsed.hostname and not parsed.username:
+            proxy = (parsed.hostname, parsed.port or 80)
     addresses = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     if not addresses or not all(provenance.public_address(a[4][0]) for a in addresses):
         raise ImageFailure('域名解析到本机、内网或非公网地址')
@@ -955,7 +1087,8 @@ def _public_connection(parts, deadline):
         except (OSError, http.client.HTTPException) as exc:
             conn.close()
             reason = '超时' if isinstance(exc, TimeoutError) else '失败'
-            raise ImageFailure(f'{label}建立 TMDB 图片隧道{reason}，请检查代理设置') from None
+            source = 'TMDB ' if host in _TMDB_IMAGE_HOSTS else ''
+            raise ImageFailure(f'{label}建立 {source}图片隧道{reason}，请检查代理设置') from None
         sock = conn.sock
     else:
         conn = http.client.HTTPConnection(host, port, timeout=_remaining(deadline))
@@ -977,70 +1110,86 @@ def _public_connection(parts, deadline):
         raise
 
 
-def _public_image(url, deadline, limit):
+def _read_image(response, deadline, limit, urls):
+    mime = (response.getheader('Content-Type') or '').split(';', 1)[0].strip().lower()
+    if mime not in _IMAGE_MIME.values():
+        raise ImageFailure(IMAGE_ERRORS['mime'])
+    length = response.getheader('Content-Length')
+    if length is not None:
+        if not re.fullmatch('[0-9]{1,12}', length):
+            raise ImageFailure('图片长度无效')
+        length = int(length)
+        if length > limit:
+            raise ImageFailure(IMAGE_ERRORS['limit'], allow_resize=True)
+    raw = bytearray()
+    while len(raw) <= limit:
+        _remaining(deadline)
+        chunk = response.read1(min(65536, limit + 1 - len(raw)))
+        if not chunk:
+            break
+        raw.extend(chunk)
+    if len(raw) > limit:
+        raise ImageFailure(IMAGE_ERRORS['limit'], allow_resize=True)
+    if length is not None and len(raw) != length:
+        raise ImageFailure(IMAGE_ERRORS['transfer'])
+    body = bytes(raw)
+    validate_image(body, mime=mime, urls=urls)
+    return body
+
+
+def _public_image(url, deadline, limit, *, assistant=True, referer=None, proxy=None):
     tmdb_only = False
+    urls = []
     for hop in range(4):
+        _remaining(deadline)
         try:
             parts = provenance.cover_link(url)
         except ValueError as exc:
             raise ImageFailure(str(exc)) from None
         if tmdb_only and (parts.scheme != 'https' or parts.hostname not in _TMDB_IMAGE_HOSTS):
             raise ImageFailure('TMDB 封面重定向超出受信图片域名')
-        tmdb_only = parts.scheme == 'https' and parts.hostname in _TMDB_IMAGE_HOSTS
-        conn = _public_connection(parts, deadline)
+        tmdb_only = assistant and parts.scheme == 'https' and parts.hostname in _TMDB_IMAGE_HOSTS
+        urls.append(url)
+        if proxy and not hop and parts.scheme == 'https' and parts.hostname not in _TMDB_IMAGE_HOSTS:
+            conn = _public_connection(parts, deadline, proxy)
+        else:
+            conn = _public_connection(parts, deadline)
         try:
             path = (parts.path or '/') + ('?' + parts.query if parts.query else '')
             headers = {'User-Agent': UA, 'Host': parts.netloc, 'Accept': ', '.join(_IMAGE_MIME.values()),
                        'Connection': 'close', 'Accept-Encoding': 'identity'}
+            if not assistant:
+                headers['Referer'] = referer if referer and not hop else f'{parts.scheme}://{parts.netloc}/'
             conn.request('GET', path, headers=headers)
             with conn.getresponse() as response:
                 if response.status in (301, 302, 303, 307, 308):
                     target = response.getheader('Location')
                     if not target or hop == 3:
-                        raise ImageFailure('封面重定向无效或超过 3 次')
-                    url = urljoin(url, target)
+                        raise ImageFailure(IMAGE_ERRORS['redirect'])
+                    try:
+                        url = urljoin(url, target)
+                    except ValueError:
+                        raise ImageFailure(IMAGE_ERRORS['redirect']) from None
                     continue
                 if response.status != 200:
                     raise ImageFailure(f'图片服务器返回 HTTP {response.status}', allow_resize=response.status == 404)
-                mime = (response.getheader('Content-Type') or '').split(';')[0].strip().lower()
-                if mime not in _IMAGE_MIME.values():
-                    raise ImageFailure('响应不是支持的图片类型')
-                length = response.getheader('Content-Length')
-                if length and (not length.isdecimal() or len(length) > 12):
-                    raise ImageFailure('封面长度无效')
-                if length and int(length) > limit:
-                    raise ImageFailure('封面超出大小限制', allow_resize=True)
-                raw = bytearray()
-                while len(raw) <= limit:
-                    _remaining(deadline)
-                    chunk = response.read1(min(65536, limit + 1 - len(raw)))
-                    if not chunk:
-                        break
-                    raw.extend(chunk)
-                if len(raw) > limit:
-                    raise ImageFailure('封面超出大小限制', allow_resize=True)
-                if length and len(raw) != int(length):
-                    raise ImageFailure('封面传输不完整')
-                body = bytes(raw)
-                ext = _image_ext(body, '')
-                size = _image_size(body)
-                if len(body) < 800 or not size or _IMAGE_MIME[ext] != mime or size[0] * size[1] > 50_000_000:
-                    raise ImageFailure('图片内容无效、大小超限或与声明类型不符')
-                return body
+                return _read_image(response, deadline, limit, urls)
         finally:
             conn.close()
 
 
-def _bounded_public_image(url, timeout, limit):
+def _bounded_public_image(url, timeout, limit, **options):
     # 系统 DNS 和慢速响应可能超出套接字超时；后台只读且不接触档案或素材。
-    if not _public_image_slots.acquire(blocking=False):
-        raise ImageFailure('图片下载繁忙，请稍后重试')
     deadline = time.monotonic() + timeout
+    # 搜索结果可能同时显示多张预览，等待下载槽位也计入总超时。
+    wait = 0 if options.get('assistant', True) else max(0, timeout)
+    if not _public_image_slots.acquire(timeout=wait):
+        raise ImageFailure('图片下载繁忙，请稍后重试')
     future = concurrent.futures.Future()
 
     def read():
         try:
-            future.set_result(_public_image(url, deadline, limit))
+            future.set_result(_public_image(url, deadline, limit, **options))
         except Exception as exc:
             future.set_exception(exc)
         finally:
@@ -1056,7 +1205,7 @@ def _bounded_public_image(url, timeout, limit):
     except ImageFailure:
         raise
     except TimeoutError:
-        raise ImageFailure('封面下载超时') from None
+        raise ImageFailure(IMAGE_ERRORS['timeout']) from None
     except socket.gaierror:
         raise ImageFailure('封面域名解析失败') from None
     except ssl.SSLError:
@@ -1070,126 +1219,62 @@ def _bounded_public_image(url, timeout, limit):
 
 
 def _public_background_image(url, timeout, limit):
-    """下载用户提供的背景直链，只连接已验证的公网地址。"""
-    deadline = time.monotonic() + timeout
-    for hop in range(4):
-        try:
-            parts = provenance.cover_link(url)
-        except ValueError as exc:
-            raise ImageFailure(str(exc)) from None
-        conn = _public_connection(parts, deadline)
-        try:
-            path = (parts.path or "/") + ("?" + parts.query if parts.query else "")
-            origin = f"{parts.scheme}://{parts.netloc}/"
-            conn.request("GET", path, headers={"User-Agent": UA, "Host": parts.netloc,
-                                                "Accept": ", ".join(_IMAGE_MIME.values()),
-                                                "Referer": origin, "Connection": "close",
-                                                "Accept-Encoding": "identity"})
-            with conn.getresponse() as response:
-                if response.status in (301, 302, 303, 307, 308):
-                    target = response.getheader("Location")
-                    if not target or hop == 3:
-                        raise ImageFailure("图片重定向无效或超过 3 次")
-                    url = urljoin(url, target)
-                    continue
-                if response.status != 200:
-                    raise ImageFailure(f"图片服务器返回 HTTP {response.status}")
-                mime = (response.getheader("Content-Type") or "").split(";", 1)[0].strip().lower()
-                if mime not in _IMAGE_MIME.values():
-                    raise ImageFailure("响应不是支持的图片类型")
-                length = response.getheader("Content-Length")
-                if length and (not length.isdecimal() or len(length) > 12):
-                    raise ImageFailure("图片长度无效")
-                if length and int(length) > limit:
-                    raise ImageFailure("图片超过大小限制")
-                raw = bytearray()
-                while len(raw) <= limit:
-                    _remaining(deadline)
-                    chunk = response.read1(min(65536, limit + 1 - len(raw)))
-                    if not chunk:
-                        break
-                    raw.extend(chunk)
-                if len(raw) > limit or (length and len(raw) != int(length)):
-                    raise ImageFailure("图片传输超过大小限制或不完整")
-                body = bytes(raw)
-                ext = _image_ext(body, "")
-                if _IMAGE_MIME.get(ext) != mime or not _image_size(body):
-                    raise ImageFailure("图片内容无效或与声明类型不符")
-                return body
-        finally:
-            conn.close()
-    raise ImageFailure("图片重定向无效或超过 3 次")
+    return _bounded_public_image(url, timeout, limit, assistant=False)
 
 
 def _download_image(url, referer=None, timeout=10, want_proxy=False, *, public_limit=None):
-    """外部文件中的图片链接走受限公网传输；站点适配器保留原有代理策略。"""
     if public_limit is not None:
         return _bounded_public_image(url, timeout, public_limit)
-    host = (urlparse(url).hostname or "").lower()
-    is_bgm = host.endswith("bgm.tv")
-    proxy_url = None
-    if want_proxy or is_bgm:
+    # 来源适配器按需使用现有代理，CONNECT 仍固定到已验证的公网 IP。
+    try:
+        host = provenance.cover_link(url).hostname
+    except ValueError as exc:
+        raise ImageFailure(str(exc)) from None
+    proxy = None
+    if host not in _TMDB_IMAGE_HOSTS and (want_proxy or host == 'bgm.tv' or host.endswith('.bgm.tv')):
         try:
-            proxy_url = resolve_proxy()
-        except Exception:
-            proxy_url = None
-    attempts = []
-    if proxy_url:
-        attempts.append(proxy_url)
-        if not is_bgm:
-            attempts.append(None)
-    else:
-        attempts.append(None)
-    for idx, px in enumerate(attempts):
-        try:
-            headers = {"Referer": referer} if referer else None
-            t = timeout if idx == 0 else min(5, timeout)
-            status, body, final, _ = http_get(url, headers=headers, proxy=px, timeout=t)
-            if status == 200 and len(body) >= 800:
-                return body
-        except Exception:
-            continue
-    return None
+            proxy = resolve_proxy()
+        except (OSError, ValueError):
+            raise ImageFailure('图片代理配置无效，请检查代理设置') from None
+    batch = getattr(_search_context, 'batch', None)
+    if batch is not None:
+        timeout = min(timeout, batch.deadline - time.monotonic())
+    return _bounded_public_image(url, timeout, EXTERNAL_RESPONSE_LIMIT, assistant=False,
+                                 referer=referer, proxy=proxy)
 
 
-def _cached_image_path(url):
-    key = hashlib.sha1(url.encode("utf-8")).hexdigest()[:20]
-    for ext in (".jpg", ".png", ".webp", ".gif"):
-        path = os.path.join(IMAGE_CACHE_DIR, key + ext)
-        if os.path.exists(path):
-            return path
-    return None
+@functools.lru_cache(maxsize=1024)
+def _check_cached_image(path, revision, limit, url):
+    # 文件被替换后重新检查，重复预览和 HEAD 请求只需核对文件指纹。
+    with open(path, 'rb') as cached:
+        body = cached.read(limit + 1)
+    if len(body) > limit:
+        raise ImageFailure(IMAGE_ERRORS['limit'])
+    validate_image(body, extension=os.path.splitext(path)[1], urls=(url,))
 
 
 def cache_remote_image(url):
-    """下载并缓存远程预览图，返回本地文件路径；失败返回 None。"""
-    if not _is_image_url_allowed(url):
-        return None
+    """旧缓存也需核对内容和后缀；只在下载完整并通过校验后原子写入。"""
     try:
-        ensure_dirs()
-    except Exception:
-        return None
-    cached = _cached_image_path(url)
-    if cached:
-        return cached
-    body = _download_image(url, referer="https://bgm.tv/" if "bgm.tv" in url else None,
-                           timeout=8, want_proxy=True)
-    if not body:
-        return None
-    ext = _image_ext(body, url)
+        provenance.cover_link(url)
+    except ValueError as exc:
+        raise ImageFailure(str(exc)) from None
     key = hashlib.sha1(url.encode("utf-8")).hexdigest()[:20]
-    dst = os.path.join(IMAGE_CACHE_DIR, key + ext)
-    tmp = dst + "." + uuid.uuid4().hex[:6] + ".tmp"
-    try:
-        with open(tmp, "wb") as f:
-            f.write(body)
-        os.replace(tmp, dst)
-    except Exception:
+    limit = min(EXTERNAL_RESPONSE_LIMIT, BACKGROUND_IMAGE_LIMIT)
+    for ext in _IMAGE_MIME:
+        path = os.path.join(IMAGE_CACHE_DIR, key + ext)
         try:
-            os.remove(tmp)
-        except Exception:
-            pass
-        return None
+            _check_cached_image(path, file_revision(path), limit, url)
+            return path
+        except (OSError, ImageFailure):
+            continue
+    body = _public_background_image(url, 8, limit)
+    dst = os.path.join(IMAGE_CACHE_DIR, key + _image_ext(body))
+    try:
+        os.makedirs(IMAGE_CACHE_DIR, exist_ok=True)
+        atomic_write_bytes(dst, body)
+    except OSError:
+        raise ImageFailure(IMAGE_ERRORS['storage']) from None
     return dst
 
 
@@ -1201,22 +1286,32 @@ def save_cover(url, referer=None, proxy=False, timeout=10):
         return url
     candidates = [url]
     host = (urlparse(url).hostname or "").lower()
-    if host in ("image.tmdb.org", "media.themoviedb.org") and "/t/p/original/" in url:
-        # original 偶发超时/被 CDN 拒绝时，回退到同图 w500；不改变其他来源的图片规则。
+    if host in _TMDB_IMAGE_HOSTS and "/t/p/original/" in url:
+        # 原图不存在或过大时采用同图 w500。
         candidates.append(url.replace("/t/p/original/", "/t/p/w500/", 1))
-    body = None
     for candidate in candidates:
-        body = _download_image(candidate, referer=referer, timeout=timeout, want_proxy=proxy)
-        if body:
-            url = candidate
+        try:
+            body = _download_image(candidate, referer=referer, timeout=timeout, want_proxy=proxy)
+            if not body:
+                continue
+            path, _ = store_cover_bytes(body, candidate)
+            if not path:
+                raise ImageFailure(IMAGE_ERRORS['storage'])
+            return path
+        except ImageFailure as exc:
+            if exc.allow_resize and candidate != candidates[-1]:
+                continue
+            failures = _cover_failures.get()
+            if failures is not None:
+                failures.append(str(exc))
             break
-    if not body:
-        return None
-    return store_cover_bytes(body, url)[0]
+    return None
 
 
 def store_cover_bytes(body, url):
-    ext = _image_ext(body, url)
+    ext = _image_ext(body)
+    if not ext:
+        raise ImageFailure(IMAGE_ERRORS['format'])
     # 同一地址的内容可能已经改变，不能覆盖旧快照仍引用的封面。
     name = hashlib.sha256(body).hexdigest()[:16] + ext
     try:
@@ -1244,7 +1339,7 @@ def prepare_cover_downloads(rows):
             row.update(coverStatus='failed', coverReason=failures[url])
             continue
         try:
-            if budget < 800:
+            if budget <= 0:
                 raise ImageFailure('已达本包封面容量上限')
             timeout = min(5, deadline - time.monotonic())
             if timeout <= 0:
@@ -1533,25 +1628,19 @@ def validate_immersive_background(value):
 
 def download_background_image(url):
     """有界下载用户明确添加的图片直链，并固定到已验证的公网地址。"""
-    try:
-        return _public_background_image(url, 15, BACKGROUND_IMAGE_LIMIT)
-    except ImageFailure as exc:
-        raise ValueError(str(exc)) from None
-    except (TimeoutError, OSError, http.client.HTTPException, ssl.SSLError):
-        raise ValueError("图片下载失败，请确认是可访问的图片直链后重试") from None
+    return _public_background_image(url, 15, BACKGROUND_IMAGE_LIMIT)
 
 
 def save_immersive_image(value):
     url = validate_immersive_background(value)
     if not url or url.startswith("/covers/"):
         raise ValueError("请填写完整的 HTTP 或 HTTPS 图片直链")
-    raw = download_background_image(url)
-    if not raw or len(raw) > BACKGROUND_IMAGE_LIMIT:
-        raise ValueError("沉浸图片为空或超过 20 MB")
-    size = _image_size(raw)
-    if not size:
-        raise ValueError("链接没有返回有效的 PNG、JPEG、WebP 或 GIF 图片")
-    name = "background_" + hashlib.sha256(raw).hexdigest() + _image_ext(raw, url)
+    return save_uploaded_immersive_image(download_background_image(url))
+
+
+def save_uploaded_immersive_image(raw, *, mime=None, extension=''):
+    ext, size = validate_image(raw, mime=mime, extension=extension)
+    name = "background_" + hashlib.sha256(raw).hexdigest() + ext
     with _lock:
         load_library()  # 下载期间档案损坏时也不能继续写入资源。
         ensure_dirs()
@@ -1559,31 +1648,14 @@ def save_immersive_image(value):
     return {"url": "/covers/" + name, "width": size[0], "height": size[1], "bytes": len(raw)}
 
 
-def save_uploaded_immersive_image(raw):
-    """Validate and save a locally selected or pasted image without trusting its filename or MIME type."""
-    if not raw or len(raw) > BACKGROUND_IMAGE_LIMIT:
-        raise ValueError("沉浸图片为空或超过 20 MB")
-    size = _image_size(raw)
-    if not size:
-        raise ValueError("文件不是有效的 PNG、JPEG、WebP 或 GIF 图片")
-    name = "background_" + hashlib.sha256(raw).hexdigest() + _image_ext(raw, "")
+def save_uploaded_cover(raw, *, mime=None, extension=''):
+    """保存本地选择的主封面；按内容命名，旧封面文件保留以支持撤销。"""
+    _, size = validate_image(raw, mime=mime, extension=extension)
     with _lock:
         load_library()
-        ensure_dirs()
-        store_media("covers", name, raw, touch=True)
-    return {"url": "/covers/" + name, "width": size[0], "height": size[1], "bytes": len(raw)}
-
-
-def save_uploaded_cover(raw):
-    """保存本地选择的主封面；按内容命名，旧封面文件保留以支持撤销。"""
-    if not raw or len(raw) > BACKGROUND_IMAGE_LIMIT:
-        raise ValueError("封面为空或超过 20 MB")
-    size = _image_size(raw)
-    if not size:
-        raise ValueError("文件不是有效的 PNG、JPEG、WebP 或 GIF 图片")
-    path, _ = store_cover_bytes(raw, "local-upload")
+        path, _ = store_cover_bytes(raw, 'local-upload')
     if not path:
-        raise ValueError("封面保存失败，请检查磁盘空间")
+        raise ImageFailure(IMAGE_ERRORS['storage'])
     return {"url": "/" + path.lstrip("/"), "width": size[0], "height": size[1], "bytes": len(raw)}
 
 
@@ -1979,7 +2051,7 @@ def gif_frame_status(raw):
 
 def upscale_metadata(raw):
     """Read orientation from the container's EXIF record, and identify animation before decoding."""
-    ext = _image_ext(raw, "")
+    ext = _image_ext(raw)
     exif = b""
     if ext == ".gif":
         return 1, gif_frame_status(raw)
@@ -2205,7 +2277,7 @@ def render_upscale(component, stage, raw, row, target, check):
     w, h, rotation = row["width"], row["height"], row["orientation"]
     display_w, display_h = (h, w) if rotation >= 5 else (w, h)
     width = max(1, (display_w * target + display_h // 2) // display_h)
-    ext = _image_ext(raw, "")
+    ext = _image_ext(raw)
     source = "input" + ext
     (stage / source).write_bytes(raw)
     intermediate = stage / "ai.png"
@@ -2239,7 +2311,7 @@ def render_upscale(component, stage, raw, row, target, check):
     if path.stat().st_size > BACKGROUND_IMAGE_LIMIT:
         raise ValueError("成图超过档案单张 20 MB 限制，请选择较低的目标高度")
     result = path.read_bytes()
-    if _image_size(result) != (width, target) or _image_ext(result, "") != "." + fmt:
+    if _image_size(result) != (width, target) or _image_ext(result) != "." + fmt:
         raise ValueError("成图尺寸或格式未通过校验")
     return result, "." + fmt
 
@@ -3424,6 +3496,23 @@ class Handler(ArchiveRequestHandler):
     def log_event(*args, **kwargs):
         return log_event(*args, **kwargs)
 
+    def handle_one_request(self):
+        # 作品或系列保存成功时，也要能单独告知封面失败；不把报告写进作品或后续请求。
+        token = _cover_failures.set([])
+        try:
+            return super().handle_one_request()
+        finally:
+            _cover_failures.reset(token)
+
+    def send_json(self, obj, code=200):
+        failures = _cover_failures.get()
+        if failures and code == 200 and obj.get('ok'):
+            item = obj.get('work') or obj.get('series') or {}
+            title = item.get('title') or item.get('name') or '当前作品'
+            report = exchange_reports.image_report(failures[0], '保存封面', VERSION, title=title)
+            obj = dict(obj, coverReport=report)
+        return super().send_json(obj, code)
+
     @staticmethod
     def file_version():
         return read_version()
@@ -3495,28 +3584,24 @@ class Handler(ArchiveRequestHandler):
             backups = list_backups(strict=True)
         return self.send_json({"ok": True, "backups": backups})
 
-    def handle_local_background(self):
-        length = self.request_length(BACKGROUND_IMAGE_LIMIT)
-        if length <= 0:
-            return self.send_json({"ok": False, "error": "沉浸图片为空或超过 20 MB"}, 400)
+    def handle_image_upload(self, save):
+        length = self.request_length(BACKGROUND_IMAGE_LIMIT, allow_empty=True)
         with _lock:
             load_library()
         raw = self.rfile.read(length)
         if len(raw) != length:
-            return self.send_json({"ok": False, "error": "图片上传不完整，请重试"}, 400)
-        return self.send_json({"ok": True, "image": save_uploaded_immersive_image(raw)})
+            raise ImageFailure(IMAGE_ERRORS['transfer'])
+        mime = self.headers.get_content_type()
+        if mime == 'application/octet-stream':
+            mime = None  # 兼容剪贴板和旧客户端的无类型二进制上传。
+        image = save(raw, mime=mime, extension=self.headers.get('X-Image-Extension', ''))
+        return self.send_json({"ok": True, "image": image})
+
+    def handle_local_background(self):
+        return self.handle_image_upload(save_uploaded_immersive_image)
 
     def handle_cover_upload(self):
-        length = self.request_length(BACKGROUND_IMAGE_LIMIT)
-        if length <= 0:
-            return self.send_json({"ok": False, "error": "封面为空或超过 20 MB"}, 413)
-        raw = self.rfile.read(length)
-        if len(raw) != length:
-            return self.send_json({"ok": False, "error": "封面上传不完整，请重试"}, 400)
-        with _lock:
-            load_library()
-            image = save_uploaded_cover(raw)
-        return self.send_json({"ok": True, "image": image})
+        return self.handle_image_upload(save_uploaded_cover)
 
     def handle_background(self, body):
         with _lock:
@@ -4192,8 +4277,8 @@ class Handler(ArchiveRequestHandler):
             raise ValueError("缺少候选资料")
         draft = body["draft"]
         for key in ("coverUrl", "cover"):
-            if draft.get(key) and not _is_image_url_allowed(draft[key]):
-                raise ValueError("来源封面地址不受支持")
+            if draft.get(key):
+                provenance.cover_link(draft[key])
         with _lock:
             work = next((w for w in load_library()["works"] if w["id"] == body.get("id")), None)
             revision = library_revision()

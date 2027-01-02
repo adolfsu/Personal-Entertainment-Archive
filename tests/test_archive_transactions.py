@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import test_core as core
+from test_background_media import png
 
 server = core.server
 
@@ -89,7 +90,7 @@ class TestArchiveTransactions(core.ServerCase):
 
     def test_changed_cover_at_same_url_keeps_undo_image(self):
         url = "https://image.tmdb.org/t/p/original/synthetic.png"
-        before, after = (b"\x89PNG" + color * 1000 for color in (b"a", b"b"))
+        before, after = png((12, 80, 180)), png((180, 80, 12))
         with patch.object(server, "_download_image", side_effect=[before, after, after]):
             old = server.save_cover(url)
             lib = server.load_library()

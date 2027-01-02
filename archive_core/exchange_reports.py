@@ -51,6 +51,54 @@ def _issue(code, operation, title='整批', record='整批', *, cover=False):
                 title=title, record=record, cover=cover)
 
 
+# 只有固定的图片失败原因可以进入可复制的报告，其他异常沿用通用文案。
+IMAGE_ERRORS = {
+    'empty': '图片内容为空',
+    'mime': '声明类型不受支持，请使用 PNG、JPEG、WebP 或 GIF 图片',
+    'format': '图片内容无效，无法识别 PNG、JPEG、WebP 或 GIF 文件头',
+    'mismatch': '图片内容与声明类型（MIME）不符',
+    'extension': '图片扩展名与实际格式不符',
+    'damaged': '图片数据不完整或像素尺寸无效',
+    'pixels': '图片超过 5000 万像素的大小限制',
+    'limit': '图片超出大小限制',
+    'transfer': '图片传输不完整',
+    'redirect': '图片重定向无效或超过 3 次',
+    'timeout': '图片下载超时',
+    'storage': '封面文件保存失败',
+}
+_PUBLIC_ERRORS = {'禁止本机、内网及非公网封面地址', '域名解析到本机、内网或非公网地址',
+                  '封面地址不是公开域名', 'TMDB 封面重定向超出受信图片域名',
+                  '只接受公开 HTTP(S) 默认端口直链，禁止凭据、签名或片段', '封面链接格式无效或过长', '封面链接格式无效'}
+
+
+def image_issue(reason, operation, title, record, *, local=False, cover=True):
+    issue = _issue('cover', operation, title, record, cover=cover)
+    if reason in _PUBLIC_ERRORS:
+        issue.update(reason='图片链接或重定向目标不符合公网直链要求。', suggestion='换用可直接访问的公开图片地址。')
+    elif reason in IMAGE_ERRORS.values():
+        issue['reason'] = reason + '。'
+        if reason == IMAGE_ERRORS['storage']:
+            return _issue('cover_save', operation, title, record, cover=cover)
+        if reason in (IMAGE_ERRORS['pixels'], IMAGE_ERRORS['limit']):
+            issue['suggestion'] = '缩小图片尺寸或压缩文件后重试。'
+        elif reason in (IMAGE_ERRORS['redirect'], IMAGE_ERRORS['timeout']):
+            issue['suggestion'] = '检查网络，或换用可直接访问的公开图片地址。'
+        else:
+            issue['suggestion'] = '核对图片类型和扩展名，换用完整的 PNG、JPEG、WebP 或 GIF 图片。'
+    if local:
+        issue.update(category=DATA, owner=MANUAL)
+    return issue
+
+
+def image_report(reason, operation, version, *, local=False, cover=True, title='当前图片'):
+    issue = image_issue(reason, operation, report_label(title), '本地文件' if local else '远程图片',
+                        local=local, cover=cover)
+    if issue['owner'] == MUSE:
+        issue['owner'] = MANUAL
+    return dict(issue, time=datetime.now().astimezone().isoformat(timespec='seconds'), version=version,
+                batch='不适用', receipt='不适用')
+
+
 def _failure(row):
     state = row.get('state')
     reason = row.get('reason', '')
@@ -97,9 +145,8 @@ def _items(rows, forced=None, titles=None):
         if code:
             yield _issue(code, operation, title, record, cover=code == 'cover')
         if not forced and row.get('coverStatus') == 'failed' and code != 'cover':
-            code = 'cover_save' if row.get('coverReason') == '封面文件保存失败' else 'cover'
             action = {'create_work': '补作品封面', 'update_series': '换系列封面'}.get(op, '换封面')
-            yield _issue(code, action, title, record, cover=True)
+            yield image_issue(row.get('coverReason'), action, title, record)
 
 
 def sync_failure(exc):

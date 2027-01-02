@@ -1,12 +1,16 @@
 """HTTP 来源校验、请求大小和远程图片边界回归测试。"""
+import io
 import json
 from pathlib import Path
 import socket
+import sys
+import zlib
 import urllib.error
 import urllib.request
 from unittest import mock
 
 import test_core as core
+from test_background_media import png
 
 
 def raw_request(method, path, body=None, headers=None):
@@ -183,3 +187,179 @@ class TestSecurityBoundaries(core.ServerCase):
             with self.assertRaises(ValueError):
                 core.server.http_get("https://example.com/data")
 
+
+
+class TestImageSecurity(core.ServerCase):
+    url = 'https://posters.example.org/art.png'
+
+    def setUp(self):
+        super().setUp()
+        core.server.write_library(core.server.default_library())
+        self.cache = Path(core.server.IMAGE_CACHE_DIR)
+        self.covers = Path(core.server.COVER_DIR)
+
+    def connection(self, body=b'', mime='image/png', *, redirect=None, length=None):
+        conn = mock.Mock()
+        response = mock.MagicMock(status=302 if redirect else 200)
+        response.__enter__.return_value = response
+        response.getheader.side_effect = {'Content-Type': mime, 'Location': redirect, 'Content-Length': length}.get
+        response.read1.side_effect = io.BytesIO(body).read1
+        conn.getresponse.return_value = response
+        return conn
+
+    def preview_failure(self, expected, url=None):
+        status, result = core.http_json('GET', core.server.image_proxy_url(url or self.url))
+        self.assertEqual(status, 502, result)
+        self.assertIn(expected, result['error'])
+        report = result['report']
+        self.assertEqual(report['category'], '封面下载失败')
+        self.assertTrue(report['reason'] and report['suggestion'] and report['owner'])
+        self.assertNotIn('example.org', str(result))
+        self.assertEqual(list(self.cache.iterdir()), [])
+
+    def test_preview_rejects_loopback_private_reserved_and_mapped_redirects(self):
+        for target in ('127.0.0.1', '[::1]', '10.0.0.5', '192.168.0.8', '169.254.1.2', '192.0.2.7',
+                       '240.0.0.8', '[::ffff:192.168.0.1]', '[2001:db8::1]'):
+            redirect = self.connection(redirect='http://' + target + '/private.png')
+            with self.subTest(target=target), mock.patch.object(core.server, '_public_connection',
+                                                               return_value=redirect) as connect:
+                self.preview_failure('非公网')
+                connect.assert_called_once()
+                redirect.close.assert_called_once()
+
+    def test_preview_rechecks_and_pins_dns_even_for_relative_redirect(self):
+        first = self.connection(redirect='/next.png')
+        public = (socket.AF_INET, socket.SOCK_STREAM, 6, '', ('93.184.216.34', 80))
+        private = (socket.AF_INET, socket.SOCK_STREAM, 6, '', ('10.0.0.2', 80))
+        with mock.patch.object(socket, 'getaddrinfo', side_effect=[[public], [public, private]]) as dns, \
+                mock.patch.object(socket, 'socket') as sock, \
+                mock.patch.object(core.server.http.client, 'HTTPConnection', return_value=first):
+            with self.assertRaisesRegex(core.server.ImageFailure, '非公网'):
+                core.server.cache_remote_image('http://posters.example.org/art.png')
+            self.assertEqual(dns.call_count, 2)
+            sock.return_value.connect.assert_called_once_with(public[4])
+        self.assertEqual(list(self.cache.iterdir()), [])
+
+    def test_preview_limits_hops_and_uses_one_deadline(self):
+        with mock.patch.object(core.server, '_public_connection', return_value=self.connection(redirect='/p')) as conn:
+            self.preview_failure('超过 3 次')
+            self.assertEqual(conn.call_count, 4)
+            self.assertEqual(len({call.args[1] for call in conn.call_args_list}), 1)
+        with mock.patch.object(core.server, '_public_connection', side_effect=TimeoutError):
+            self.preview_failure('超时')
+
+    def test_preview_enforces_declared_and_streamed_size_and_truncation(self):
+        for connection, error in [(self.connection(length='101'), '大小限制'),
+                                  (self.connection(b'x' * 101), '大小限制'),
+                                  (self.connection(b'x', length='88'), '不完整')]:
+            with mock.patch.object(core.server, 'EXTERNAL_RESPONSE_LIMIT', 100), \
+                    mock.patch.object(core.server, '_public_connection', return_value=connection):
+                self.preview_failure(error)
+
+    def test_public_sources_cache_reuse_and_local_cover_save(self):
+        for url in ('https://image.tmdb.org/t/p/original/poster.png', 'https://img3.doubanio.com/p.png',
+                    'https://any-cdn.example.org/image?id=1', 'https://93.184.216.34/a.PNG'):
+            with self.subTest(url=url), mock.patch.object(core.server, '_public_connection', side_effect=[
+                    self.connection(redirect='https://new-cdn.example.org/poster.png'),
+                    self.connection(png(), 'IMAGE/PNG; charset=binary'), self.connection(png())]) as connect:
+                endpoint = core.server.image_proxy_url(url)
+                for _ in range(2):
+                    self.assertEqual(core.http('GET', endpoint), (200, png()))
+                saved = core.server.save_cover(url)
+                self.assertEqual((Path(core.server.DATA_DIR) / saved).read_bytes(), png())
+                self.assertEqual(connect.call_count, 3)
+        self.assertEqual(len(list(self.cache.iterdir())), 4)
+        self.assertEqual(len(list(self.covers.iterdir())), 1)
+
+    def test_invalid_legacy_cache_is_never_served(self):
+        with mock.patch.object(core.server, '_public_connection', return_value=self.connection(png())):
+            cached = Path(core.server.cache_remote_image(self.url))
+        cached.write_bytes(b'<html>bad cache</html>')
+        with mock.patch.object(core.server, '_public_connection', return_value=self.connection(png())) as connect:
+            self.assertEqual(core.http('GET', core.server.image_proxy_url(self.url)), (200, png()))
+            connect.assert_called_once()
+        self.assertEqual(cached.read_bytes(), png())
+
+    def test_bad_content_rejected_in_preview_cover_and_local_uploads(self):
+        for raw, mime, ext, reason in [(b'<html>error</html>' * 100, 'image/png', '.png', '无效'),
+                                        (b'', 'image/png', '.png', '为空'),
+                                        (png(), 'image/jpeg', '.png', 'MIME'),
+                                        (png(), 'image/png', '.jpg', '扩展名'),
+                                        (png()[:24], 'image/png', '.png', '不完整'),
+                                        (png(), 'text/html', '.png', '类型')]:
+            url = 'https://images.example.org/poster' + ext
+            with self.subTest(reason=reason), mock.patch.object(core.server, '_public_connection',
+                                                               side_effect=[self.connection(raw, mime) for _ in range(3)]):
+                self.preview_failure(reason, url)
+                self.assertIsNone(core.server.save_cover(url))
+                with self.assertRaisesRegex(core.server.ImageFailure, reason):
+                    core.server._download_image(url, public_limit=4096)
+                for path in ('/api/covers/local', '/api/backgrounds/local'):
+                    status, response, _ = raw_request('POST', path, raw, {'Origin': core.BASE_URL,
+                        'Content-Type': mime, 'X-Image-Extension': ext})
+                    self.assertEqual(status, 415 if mime == 'text/html' else 400)
+                    report = json.loads(response)['report']
+                    self.assertEqual(report['category'], '本地数据问题')
+                    self.assertIn(reason, report['reason'])
+                self.assertEqual(list(self.covers.iterdir()), [])
+
+    def test_remote_failure_reports_reason_and_keeps_work(self):
+        with mock.patch.object(core.server, '_public_connection', return_value=self.connection(png(), 'image/jpeg')):
+            status, saved = core.http_json('POST', '/api/works', dict(title='新作品', category='book', coverUrl=self.url))
+        self.assertEqual(status, 200, saved)
+        self.assertIn('MIME', saved['coverReport']['reason'])
+        self.assertEqual(saved['coverReport']['title'], '新作品')
+        work, = core.server.load_library()['works']
+        self.assertFalse(work['cover'])
+        self.assertNotIn('coverReport', work)
+        self.assertEqual(list(self.covers.iterdir()), [])
+
+    def test_assistant_failure_includes_specific_sanitized_reason_in_pending_report(self):
+        work = dict(category='movie', title='封面测试', coverUrl=self.url)
+        bundle = dict(protocolVersion=2, type='operation_bundle', baseRevision=core.server.library_revision(),
+                      operations=[dict(op='create_work', clientWorkKey='movie', work=work)])
+        status, preview = core.http_json('POST', '/api/assistant/preview', dict(bundle=bundle))
+        self.assertEqual(status, 200, preview)
+        with mock.patch.object(core.server, '_public_connection', return_value=self.connection(png(), 'image/jpeg')):
+            status, receipt = core.http_json('POST', '/api/assistant/apply', preview)
+        self.assertEqual(status, 200, receipt)
+        self.assertEqual(receipt['coverSummary']['failed'], 1)
+        report, = core.http_json('GET', '/api/exchange/reports')[1]['items']
+        self.assertEqual((report['title'], report['category'], report['owner']), ('封面测试', '封面下载失败', 'Muse 助手侧记录'))
+        self.assertIn('MIME', report['reason'])
+        self.assertNotIn('example.org', str(report))
+        self.assertEqual(list(self.covers.iterdir()), [])
+
+    def test_oversized_upload_returns_report_without_saving(self):
+        with mock.patch.object(core.server, 'BACKGROUND_IMAGE_LIMIT', 1024):
+            for path in ('/api/covers/local', '/api/backgrounds/local'):
+                status, raw, _ = raw_request('POST', path, b'x' * (2 * 1024 * 1024),
+                                             {'Origin': core.BASE_URL, 'Content-Type': 'image/png'})
+                self.assertEqual(status, 413)
+                self.assertIn('大小限制', json.loads(raw)['report']['reason'])
+        self.assertEqual(list(self.covers.iterdir()), [])
+
+    def test_portable_runtime_checks_png_pixels_against_declared_size(self):
+        changed = bytearray(png())
+        changed[16:20] = (64).to_bytes(4, 'big')
+        changed[29:33] = zlib.crc32(changed[12:29]).to_bytes(4, 'big')
+        with mock.patch.dict(sys.modules, {'PIL': None}):
+            self.assertEqual(core.server.validate_image(png()), ('.png', (32, 24)))
+            with self.assertRaisesRegex(core.server.ImageFailure, '尺寸无效'):
+                core.server.validate_image(bytes(changed))
+
+    def test_valid_uploads_preserve_bytes_and_dimensions_for_all_formats(self):
+        from PIL import Image
+        for fmt in ('JPEG', 'PNG', 'GIF', 'WEBP'):
+            stream = io.BytesIO()
+            Image.new('RGB', (47, 29), (12, 42, 100)).save(stream, fmt)
+            body = stream.getvalue()
+            with self.subTest(fmt=fmt):
+                status, response, _ = raw_request('POST', '/api/covers/local', body, {'Origin': core.BASE_URL,
+                    'Content-Type': 'image/' + fmt.lower(), 'X-Image-Extension': '.' + fmt})
+                self.assertEqual(status, 200, response)
+                result = json.loads(response)['image']
+                with mock.patch.dict(sys.modules, {'PIL': None}):
+                    self.assertEqual(core.server.validate_image(body)[1], (47, 29))
+                self.assertEqual((result['width'], result['height']), (47, 29))
+                self.assertEqual(core.http('GET', result['url']), (200, body))

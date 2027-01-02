@@ -419,6 +419,7 @@
         if (!r || !isCurrentAdd(a)) return;
         if (!r.ok) return toast(r.error || "分季导入失败", true);
         finishAdd(a);
+        if (r.coverReport) return toast("部分封面待补。" + r.coverReport.reason, true);
         toast(r.changed ? "系列和分季已保存" : "没有需要新增的季");
       };
       return;
@@ -575,7 +576,8 @@
     a.tmdbPreview = null;
     a.draft = JSON.parse(JSON.stringify(r.work));
     finishAdd(a);
-    toast(r.action === "updated"
+    if (r.coverReport) toast("资料已处理，封面待补。" + r.coverReport.reason, true);
+    else toast(r.action === "updated"
       ? (overwrite ? "已用 TMDB 非空字段覆盖，评分、经历、系列和用户字段已保留" : "已按保护规则合并，已有非空资料未覆盖")
       : "已导入");
   }
@@ -603,7 +605,8 @@
     if (!r.ok) return toast(r.error || "保存失败", true);
 
     finishAdd(a);
-    toast(r.action === "updated"
+    if (r.coverReport) toast("资料已处理，封面待补。" + r.coverReport.reason, true);
+    else toast(r.action === "updated"
       ? (selection.mode === "overwrite" ? "已覆盖已有 TMDB 作品，评分、经历、系列和用户字段已保留" : "已更新相同 TMDB 条目，已有非空资料未覆盖")
       : "已入库");
     openCurrentWork(r.work.id);

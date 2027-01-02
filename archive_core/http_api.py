@@ -6,18 +6,28 @@ import mimetypes
 import os
 import re
 import secrets
+import socket
 import threading
+import time
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
 import update_release
+from . import exchange_reports
 from .provenance import Conflict
 from .storage import LibraryCorrupt
 
 
 MAX_JSON_BODY = 2 * 1024 * 1024
 MAX_OPERATION_BUNDLE_BODY = 2 * 1024 * 1024
+
+
+class ImageFailure(ValueError):
+    """图片下载或校验的可展示错误，不含原始链接或上游异常。"""
+    def __init__(self, message, *, allow_resize=False):
+        super().__init__(message)
+        self.allow_resize = allow_resize
 
 
 class RequestBodyError(ValueError):
@@ -78,10 +88,30 @@ class ArchiveRequestHandler(BaseHTTPRequestHandler):
         try:
             self.wfile.write(body)
         except Exception:
-            pass
+            return
+        if code == 413 and self.close_connection:
+            # Windows 在请求体仍在发送时直接关闭套接字可能丢失 413 响应。
+            # 先发出响应和 FIN，再限时丢弃在途数据，不解析或保存超限内容。
+            try:
+                self.connection.shutdown(socket.SHUT_WR)
+                deadline = time.monotonic() + 0.1
+                while time.monotonic() < deadline:
+                    self.connection.settimeout(0.02)
+                    if not self.connection.recv(65536):
+                        break
+            except OSError:
+                pass
 
     def send_json(self, obj, code=200):
         self._send(code, json.dumps(obj, ensure_ascii=False))
+
+    def image_error(self, message, status):
+        path = urlparse(self.path).path
+        operation = {"/api/img": "预览封面", "/api/covers/local": "上传封面",
+                     "/api/backgrounds/local": "上传背景图", "/api/backgrounds": "下载背景图"}[path]
+        report = exchange_reports.image_report(message, operation, self.app_version,
+                                                local=path.endswith("/local"), cover="backgrounds" not in path)
+        self.send_json({"ok": False, "error": message, "report": report}, status)
 
     def csrf_token(self):
         lock = _csrf_state(self.server)
@@ -116,6 +146,10 @@ class ArchiveRequestHandler(BaseHTTPRequestHandler):
         if not allow_empty:
             actual = self.headers.get_content_type()
             if actual not in content_types:
+                self.close_connection = True
+                if urlparse(self.path).path in ("/api/backgrounds/local", "/api/covers/local"):
+                    self.image_error(exchange_reports.IMAGE_ERRORS["mime"], 415)
+                    return False
                 self.send_json({"ok": False, "error": "请求内容类型不受支持"}, 415)
                 return False
         return True
@@ -162,7 +196,10 @@ class ArchiveRequestHandler(BaseHTTPRequestHandler):
         preview = url.path == "/api/img"
         if preview:
             source = parse_qs(url.query).get("url", [""])[0]
-            path = self.cache_image(source)
+            try:
+                path = self.cache_image(source)
+            except ImageFailure as exc:
+                return self.image_error(str(exc), 502)
         else:
             name = unquote(url.path.removeprefix("/covers/"))
 
@@ -184,9 +221,10 @@ class ArchiveRequestHandler(BaseHTTPRequestHandler):
                         body = image.read()
         if not path:
             if preview:
-                return self._send(502, "image unavailable", "text/plain; charset=utf-8")
+                return self.image_error("预览图片暂时不可用", 502)
             return self._send(404, "not found", "text/plain; charset=utf-8")
         self.send_response(304 if matched else 200)
+        self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Cache-Control", cache)
         self.send_header("ETag", "W/" + tag)
         if not matched:
@@ -463,7 +501,11 @@ class ArchiveRequestHandler(BaseHTTPRequestHandler):
                             "error": f"主档案损坏，已停止写入以保护原文件：{e.reason}"}, 409)
         except Conflict as e:
             self.send_json({"ok": False, "error": str(e)}, 409)
+        except ImageFailure as e:
+            self.image_error(str(e), 400)
         except RequestBodyTooLarge as e:
+            if p in ("/api/backgrounds/local", "/api/covers/local"):
+                return self.image_error(exchange_reports.IMAGE_ERRORS["limit"], 413)
             self.send_json({"ok": False, "error": str(e)}, 413)
         except RequestBodyError as e:
             self.send_json({"ok": False, "error": str(e)}, 400)

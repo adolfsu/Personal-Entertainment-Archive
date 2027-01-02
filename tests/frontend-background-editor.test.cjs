@@ -49,3 +49,11 @@ test('form reads reject an unfinished link and preserve the complete local order
   fields['[data-background-link]'].value='https://example.com/pending.png';
   assert.throws(()=>backgroundEditor.read(root,'test'),/未添加/);
 });
+
+test('uploads declare MIME and only the extension, including unnamed clipboard blobs',()=>{
+  const headers = backgroundEditor.imageHeaders({name:'私密标题.JPEG',type:'image/jpeg'});
+  assert.deepEqual({...headers},{'Content-Type':'image/jpeg','X-Image-Extension':'.jpeg'});
+  assert.deepEqual({...backgroundEditor.imageHeaders({type:'image/png'})},{'Content-Type':'image/png'});
+  assert.deepEqual({...backgroundEditor.imageHeaders({})},{'Content-Type':'application/octet-stream'});
+  assert.throws(()=>backgroundEditor.imageHeaders({name:'fake.png.html', type:'image/png'}),/扩展名/);
+});

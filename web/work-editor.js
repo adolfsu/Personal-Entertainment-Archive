@@ -581,7 +581,7 @@ function renderForm() {
     const note = el("#coverReplaceNote");
     if (note) note.textContent = "正在上传并生成替换预览…";
     try {
-      const response = await fetch("/api/covers/local", {method: "POST", headers: {"Content-Type": file.type || "application/octet-stream"}, body: file});
+      const response = await fetch("/api/covers/local", {method: "POST", headers: ArchiveV2.backgroundEditor.imageHeaders(file), body: file});
       const result = await response.json();
       if (!response.ok || !result.ok || !result.image?.url) throw Error(result.error || "封面上传失败");
       d.cover = result.image.url;
@@ -762,7 +762,7 @@ async function saveRefill(a, preview, fields) {
     el("#rfError").textContent = r.error || "更新失败，请重新预览";
     return;
   }
-  const warnings = (r.warnings || []).join("；");
+  const warnings = r.coverReport?.reason || (r.warnings || []).join("；");
   if (r.changed === false) return toast(warnings || "资料未变更", Boolean(warnings));
   a.draft = JSON.parse(JSON.stringify(r.work));
   clearAddPreview(a);
@@ -865,7 +865,7 @@ async function saveWorkForm(a) {
     if (immersiveReturn) a.saving = true;
     finishAdd(a);
     if (immersiveReturn) requestAnimationFrame(() => immersiveView?.editReturned(immersiveReturn.scrollTop));
-    toast("已保存");
+    toast(r.coverReport ? "已保存，封面待补。" + r.coverReport.reason : "已保存", !!r.coverReport);
     return;
   }
   const ratingInput = el("#fRating");
@@ -883,6 +883,7 @@ async function saveWorkForm(a) {
   if (!isCurrentAdd(a)) return;
   if (!r.ok) return toast(r.error || "保存失败", true);
 
-  finishAdd(a); toast("已入库");
+  finishAdd(a);
+  toast(r.coverReport ? "已入库，封面待补。" + r.coverReport.reason : "已入库", !!r.coverReport);
   openCurrentWork(r.work.id);
 }

@@ -1161,7 +1161,7 @@ function renderSeriesDrawer() {
     const note = el("#sCoverNote");
     if (note) note.textContent = "正在上传系列封面预览…";
     try {
-      const response = await fetch("/api/covers/local", {method: "POST", headers: {"Content-Type": file.type || "application/octet-stream"}, body: file});
+      const response = await fetch("/api/covers/local", {method: "POST", headers: ArchiveV2.backgroundEditor.imageHeaders(file), body: file});
       const result = await response.json();
       if (!response.ok || !result.ok || !result.image?.url) throw Error(result.error || "封面上传失败");
       el("#sCover").value = result.image.url;
@@ -1362,7 +1362,7 @@ function renderSeriesDrawer() {
     if (!payload.name) return toast("系列名称不能为空", true);
     const r = await api(`/api/series/${s.id}`, { method: "PATCH", body: payload });
     if (!r.ok) return toast(r.error || "保存失败", true);
-    toast("已保存");
+    toast(r.coverReport ? "已保存，封面待补。" + r.coverReport.reason : "已保存", !!r.coverReport);
   };
   el("#sDelete").onclick = async () => {
     const ok = await confirmDialog({

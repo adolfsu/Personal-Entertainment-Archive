@@ -1,5 +1,6 @@
 """Regression checks for grouped background upscaling on an isolated archive."""
 import hashlib
+import io
 import json
 import struct
 import tempfile
@@ -60,8 +61,10 @@ class TestUpscale(core.ServerCase):
         self.assertEqual(server.upscale_metadata(header + frame * 2 + b";"), (1, "动图"))
         self.assertEqual(server.upscale_metadata(header + frame[:-2]), (1, "图片无法读取"))
         tiff = b"Exif\0\0II*\0\x08\0\0\0" + struct.pack("<HHHIH", 1, 274, 3, 1, 6) + bytes(6)
-        jpeg = (b"\xff\xd8\xff\xe1" + struct.pack(">H", len(tiff) + 2) + tiff
-                + b"\xff\xc0\x00\x0b\x08" + struct.pack(">HH", 600, 1400) + b"\x01\x01\x11\x00")
+        from PIL import Image
+        stream = io.BytesIO()
+        Image.new("RGB", (1400, 600)).save(stream, "JPEG", exif=tiff)
+        jpeg = stream.getvalue()
         rotated = server.save_uploaded_immersive_image(jpeg)["url"]
         lib = server.load_library()
         lib["works"][0]["immersiveBackgroundUrls"].append(rotated)
