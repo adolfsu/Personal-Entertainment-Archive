@@ -39,7 +39,7 @@ _SENSITIVE = re.compile(r'(?i)[/\\@\x00-\x1f\x7f\ud800-\udfff]|authorization|bea
                         r'api[_ -]?key|secret|cookie|sk-|密码|令牌|密钥|凭据|[a-z0-9_-]{40,}|eyJ[\w-]+\.')
 
 
-def _label(value):
+def report_label(value):
     if not isinstance(value, str) or not value.strip():
         return ''
     return '已脱敏' if _SENSITIVE.search(value) else value.strip()[:100]
@@ -83,9 +83,9 @@ def _items(rows, forced=None, titles=None):
     for index, row in enumerate(rows, 1):
         op = row.get('op')
         operation = OPERATIONS.get(op, '导入记录') if isinstance(op, str) else '导入记录'
-        wid = _label(row.get('targetWorkId')) or _label(row.get('seriesId'))
-        key = _label(row.get('targetClientWorkKey')) or _label(row.get('clientWorkKey'))
-        title = _label(row.get('title')) or _label(names.get(key)) or _label((titles or {}).get(wid))
+        wid = report_label(row.get('targetWorkId')) or report_label(row.get('seriesId'))
+        key = report_label(row.get('targetClientWorkKey')) or report_label(row.get('clientWorkKey'))
+        title = report_label(row.get('title')) or report_label(names.get(key)) or report_label((titles or {}).get(wid))
         title = title or ('系列待匹配' if op == 'update_series' else '作品待匹配')
         record = f'第 {index} 项'
         if wid or key:

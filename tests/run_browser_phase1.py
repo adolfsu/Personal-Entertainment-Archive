@@ -55,6 +55,54 @@ def offline_sources(server, scenario, base):
         server._tmdb_client = tmdb_api.Client(base, transport=tmdb)
 
 
+def upscale_fixture(server):
+    """使用合成图；可选本机组件只读校验后复制到临时目录。"""
+    from io import BytesIO
+    from PIL import Image
+
+    lib = server.load_library()
+    for index, title in enumerate(('海上日出', '山间来信', '夏夜星河', '远方的灯塔')):
+        image = Image.new('RGB', (512, 288), (40 + 14 * index, 95, 160))
+        stream = BytesIO()
+        image.save(stream, format='PNG')
+        url = server.save_uploaded_immersive_image(stream.getvalue())['url']
+        work = server.normalize_work(dict(title=title, category='movie'))
+        work.update(immersiveBackgroundUrl=url, immersiveBackgroundUrls=[url])
+        lib['works'].append(work)
+    server.write_library(lib)
+    component = os.environ.get('PEA_UPSCALE_COMPONENT')
+    original_render = server.render_upscale
+    if component:
+        server.upscale_locations = lambda: [server.upscale_component(), Path(component)]
+        process = server.run_upscale_process
+        pwsh = Path(os.environ['LOCALAPPDATA']) / 'Microsoft/WindowsApps/pwsh.exe'
+
+        def run(args, *params):
+            if '-FinishUpscale' in args:
+                args[0] = str(pwsh)
+            process(args, *params)
+
+        server.run_upscale_process = run
+    else:
+        server.prepare_upscale_component = lambda *args: None
+        server.probe_upscale = lambda *args: time.sleep(0.6)
+
+    def render(component_dir, stage, raw, row, target, check):
+        # 1080 走完整放大流程；另两档用于验证静音和指定位置故障。
+        if component and target != 1440 and target != 2160:
+            return original_render(component_dir, stage, raw, row, target, check)
+        time.sleep(0.55)
+        check()
+        if target == 2160 and row['title'] == '山间来信':
+            raise ValueError('模拟上游异常 ' + str(stage))
+        output = BytesIO()
+        with Image.open(BytesIO(raw)) as source:
+            source.resize((round(source.width * target / source.height), target)).save(output, format='PNG')
+        return output.getvalue(), '.png'
+
+    server.render_upscale = render
+
+
 with tempfile.TemporaryDirectory(prefix='grdag-phase1-ui-') as temporary, isolated_providers():
     os.environ['GRDAG_BASE_DIR'] = temporary
     os.environ['GRDAG_SKIP_PROXY_DETECT'] = '1'
@@ -108,5 +156,8 @@ with tempfile.TemporaryDirectory(prefix='grdag-phase1-ui-') as temporary, isolat
         jianguoyun.Client.download = Mock(side_effect=lambda filename: (inbox / filename).read_bytes())
         jianguoyun.Client.upload = Mock(side_effect=lambda filename, data: (outbox / filename).write_bytes(data))
     httpd = server.ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
+    if os.environ.get('PEA_UPSCALE_FIXTURE') == '1':
+        upscale_fixture(server)
+        httpd.upscale = server.UpscaleJobs()
     print('http://127.0.0.1:'+str(httpd.server_port)+'/static/phase1-browser.html', flush=True)
     serve(httpd)

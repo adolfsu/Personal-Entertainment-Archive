@@ -1187,6 +1187,48 @@ html[data-mode="light"] .modal-box{
   #settingsBody [data-settings-panel]{padding-block:12px}
 }
 
+/* 素材管理 · 按后台实际处理张数更新，不按时间推算。 */
+.upscale-sound{display:inline-flex;align-items:center;gap:9px;cursor:pointer;font-size:13px;color:var(--lenso-label-secondary)}
+#upscaleSound{appearance:none;margin:0;width:34px;height:20px;border:0;padding:3px;border-radius:20px;background:var(--lenso-fill-primary);cursor:pointer}
+#upscaleSound::after{content:"";display:block;width:14px;height:14px;border-radius:50%;background:white;box-shadow:0 1px 3px rgba(0,0,0,.22)}
+#upscaleSound:checked{background:var(--lenso-tint)}
+#upscaleSound:checked::after{transform:translateX(14px)}
+#upscaleProgress{--progress-color:var(--lenso-tint);padding:14px 16px;border-radius:14px;margin-bottom:12px;
+  border:1px solid color-mix(in srgb,var(--progress-color) 36%,transparent);background:color-mix(in srgb,var(--progress-color) 10%,transparent);
+  font-variant-numeric:tabular-nums;line-height:1.45}
+#upscaleProgress[data-phase="finished"]{--progress-color:var(--lenso-system-green)}
+#upscaleProgress[data-phase="failed"]{--progress-color:var(--lenso-system-red)}
+.upscale-heading,.upscale-line,.upscale-actions{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px 12px}
+.upscale-heading strong{display:flex;align-items:center;gap:9px;font-size:16px;font-weight:600}
+.upscale-heading strong::before{content:"";width:9px;height:9px;border-radius:50%;background:var(--progress-color)}
+#upscaleProgress:is([data-phase="finished"],[data-phase="failed"]) strong#upscaleStage::before{content:"✓";width:22px;height:22px;color:#fff;display:grid;place-items:center;font:700 15px/1 system-ui}
+#upscaleProgress[data-phase="failed"] strong#upscaleStage::before{content:"!"}
+#upscalePercent{font-size:19px;font-weight:650;color:color-mix(in srgb,var(--progress-color) 72%,var(--lenso-label-primary))}
+#upscaleBar{display:block;appearance:none;width:100%;height:8px;border:0;border-radius:9px;margin-top:10px;background:var(--lenso-fill-secondary);overflow:hidden}
+#upscaleBar::-webkit-progress-bar{background:transparent}
+#upscaleBar::-webkit-progress-value{background:var(--progress-color);border-radius:9px}
+#upscaleBar::-moz-progress-bar{background:var(--progress-color);border-radius:9px}
+.upscale-line{margin-top:9px;font-size:13px;color:var(--lenso-label-secondary)}
+#upscaleCount{white-space:nowrap;color:var(--lenso-label-primary)}
+#upscaleIssueDetails{border-top:1px solid var(--lenso-separator);padding-top:5px;margin-top:12px;font-size:13px}
+#upscaleIssueDetails p{margin:6px 0 9px}
+#upscaleIssueContext{font-size:12px;color:var(--lenso-label-secondary)}
+#upscaleIssueText{width:100%;min-height:9em;margin-top:10px}
+#upscaleGroups{min-width:0;border:0;padding:0;margin:12px 0;font-size:13px;font-variant-numeric:tabular-nums}
+#upscaleGroups label{display:grid;grid-template-columns:auto 1fr 1.2fr .65fr 1fr;align-items:center;gap:8px;padding:7px 10px;border-radius:9px;color:var(--lenso-label-secondary);cursor:pointer}
+#upscaleGroups label:has(input:checked){background:var(--accent-soft);color:var(--lenso-label-primary)}
+#upscaleGroups input{margin:0;accent-color:var(--lenso-tint);width:15px;height:15px}
+#upscaleGroups strong{font-weight:500;color:var(--lenso-label-primary)}
+#upscaleGroups span:last-child{text-align:right}
+#upscaleGroups:disabled label{cursor:default}
+.upscale-actions label{display:flex;align-items:center;gap:9px;font-size:13px}
+@media(max-width:760px){
+  #upscaleGroups label{grid-template-columns:auto 1fr 1fr;gap:4px 8px}
+  #upscaleGroups span:nth-child(3){grid-row:2;grid-column:2}
+  #upscaleGroups span:nth-child(4){text-align:right}
+  #upscaleGroups span:last-child{grid-row:2;grid-column:3}
+}
+
 /* 设置行 */
 .option-line{display:flex;align-items:center;justify-content:space-between;gap:14px;margin-bottom:12px}
 .media-cleanup-actions{display:flex;flex-wrap:wrap;gap:8px}

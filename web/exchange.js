@@ -53,6 +53,24 @@
       <div id="reportItems"></div>
     </section>`;
 
+  function reportLines(item) {
+    const context = item.time + ' · PEA ' + item.version + ' · 批次 ' + item.batch + ' · 回执 ' + item.receipt;
+    const label = '【' + item.category + '】' + item.title + ' · ' + item.record + ' · ' + item.operation;
+    const advice = '处理方　' + item.owner + '｜下一步　' + item.suggestion;
+    return {context, label, advice};
+  }
+
+  async function copyReport(field, toast) {
+    try {
+      await navigator.clipboard.writeText(field.value);
+      toast('错误报告已复制');
+    } catch {
+      field.hidden = false;
+      field.select();
+      toast('剪贴板不可用，已全选报告，请手动复制', true);
+    }
+  }
+
   function create({api, el, esc, toast, importBundle, importMuse, cancelPreview, openModal, closeModal, openSettings}) {
     const post = (action, body = {}) => api('/api/exchange/' + action, {method:'POST', body});
     const fields = {url:'#davUrl', folder:'#davFolder', account:'#davAccount', password:'#davPassword'};
@@ -78,14 +96,12 @@
         sections.push('<h4>' + title + '</h4>');
         let lastContext;
         for (const item of rows) {
-          const context = item.time + ' · PEA ' + item.version + ' · 批次 ' + item.batch + ' · 回执 ' + item.receipt;
+          const {context, label, advice} = reportLines(item);
           if (context !== lastContext) {
             lines.push(context);
             sections.push('<p class="tip">' + esc(context) + '</p>');
             lastContext = context;
           }
-          const label = '【' + item.category + '】' + item.title + ' · ' + item.record + ' · ' + item.operation;
-          const advice = '处理方　' + item.owner + '｜下一步　' + item.suggestion;
           lines.push(label, '原因　' + item.reason, advice);
           sections.push('<article class="exchange-issue"><strong>' + esc(label) + '</strong>' +
             '<p>' + esc(item.reason) + '</p><p>' + esc(advice) + '</p>' +
@@ -102,17 +118,6 @@
       if (request !== reportRequest) return;
       if (result.ok) renderReports(result);
       else toast('待处理报告读取失败，请重新打开同步查看', true);
-    }
-    async function copyReport() {
-      const field = el('#reportText');
-      try {
-        await navigator.clipboard.writeText(field.value);
-        toast('错误报告已复制');
-      } catch {
-        field.hidden = false;
-        field.select();
-        toast('剪贴板不可用，已全选报告，请手动复制', true);
-      }
     }
     async function fileError(message) {
       toast(message, true);
@@ -225,7 +230,7 @@
       el('#davSync').onclick = () => check(false);
       el('#davQueue').onchange = previewSelected;
       el('#museFile').onchange = importMuse;
-      el('#copyReport').onclick = copyReport;
+      el('#copyReport').onclick = () => copyReport(el('#reportText'), toast);
       el('#reportItems').onclick = async event => {
         const button = event.target.closest('[data-resolve]');
         if (!button || button.disabled) return;
@@ -369,5 +374,5 @@
     }
     return {bind, startup, dirty, delivered, close, setView, setApplying, refreshReports, fileError};
   }
-  globalThis.ArchiveV2 = Object.assign(globalThis.ArchiveV2 || {}, {exchange:{html, create}});
+  globalThis.ArchiveV2 = Object.assign(globalThis.ArchiveV2 || {}, {exchange:{html, create, reportLines, copyReport}});
 })();

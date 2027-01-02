@@ -2296,6 +2296,27 @@ def commit_upscale(prepared):
     return len(used), bindings
 
 
+def upscale_failure(exc, phase, operation):
+    # 上游输出、组件目录和异常原文只能进脱敏日志。只向报告提供固定提示。
+    if isinstance(exc, OSError) or phase == "committing":
+        return "本地数据问题", "图片或档案读写失败。", "检查磁盘空间和文件权限，刷新分组后重试。"
+    if str(exc) in ("原图已变更或移除", "这组图片已有变化，请刷新后重新选择", "这组没有低于目标高度的图片"):
+        return "版本变化", "这组图片已有变化，当前选择已失效。", "刷新分组，重新核对图片和目标高度。"
+    if phase == "preparing" and operation == "install":
+        return "组件安装失败", "高清化组件未能下载或通过校验。", "检查网络后重试，或选择本机的 Upscayl 2.15.0 目录。"
+    if phase == "preparing":
+        return "组件检测失败", "未找到完整、兼容的高清化组件。", "重新安装组件，或选择本机的 Upscayl 2.15.0 目录。"
+    if "超时" in str(exc):
+        return "高清化失败", "处理图片超时。", "尝试较低的目标高度，并检查显卡驱动。"
+    if "20 MB" in str(exc):
+        return "高清化失败", "成图超过单张 20 MB 的限制。", "选择较低的目标高度后重试。"
+    if phase == "checking":
+        return "组件检测失败", "显卡试跑或成图校验失败。", "检查 Vulkan 显卡驱动和显存，再检测此电脑。"
+    if phase == "scanning":
+        return "本地数据问题", "无法读取当前图片分组。", "检查档案和图片文件，刷新分组后重试。"
+    return "高清化失败", "图片放大或成图校验失败。", "检查原图是否可打开，检测显卡后尝试较低的目标高度。"
+
+
 class UpscaleJobs:
     def __init__(self):
         self.lock = threading.Lock()
@@ -2340,14 +2361,35 @@ class UpscaleJobs:
             if self.closing or self.state["active"]:
                 raise ValueError("已有任务正在运行，请稍候")
             self.cancel.clear()
-            self.state = dict(phase="preparing", active=True, message="正在检查组件…", done=0, total=0, issues=[])
+            scanning = operation == "start"
+            self.state = dict(phase="scanning" if scanning else "preparing", active=True,
+                              jobId=uuid.uuid4().hex[:12], operation=operation, target=body.get("height") if scanning else None,
+                              message="正在核对图片分组…" if scanning else "正在检查组件…", done=0, total=0, issues=[])
             self.thread = threading.Thread(target=self.run, args=(operation, body), name="upscale")
             self.thread.start()
+
+    def failure(self, exc, operation, row=None, index=None):
+        log_event("upscale", operation, "fail", str(exc), logging.WARNING)
+        with self.lock:
+            phase = self.state["phase"]
+            batch = self.state.get("jobId", "未分配")
+        category, reason, suggestion = upscale_failure(exc, phase, operation)
+        action = {"install": "安装高清化组件", "detect": "检测显卡", "start": "大图高清化"}[operation]
+        title, record = "整批", "保存图片及绑定" if phase == "committing" else "准备任务"
+        if row:
+            title = exchange_reports.report_label(row["title"]) or "未命名作品"
+            record = f"第 {index} 张 · {row['width']} × {row['height']} · 图片 {row['digest'][:12]}"
+        report = dict(time=datetime.now().astimezone().isoformat(timespec="seconds"), version=VERSION,
+                      batch=batch, receipt="不适用", category=category, title=title, record=record,
+                      operation=action, reason=reason, suggestion=suggestion, owner=exchange_reports.LOCAL)
+        self.publish(report=report, issues=[f"{title} · {record} · {reason}"])
+        return reason
 
     def run(self, operation, body):
         try:
             rows = []
             if operation == "start":
+                self.publish(phase="scanning", message="正在核对图片分组…")
                 catalog, inventory = upscale_inventory()
                 group = next(g for g in catalog["groups"] if g["id"] == body["group"])
                 if group["token"] != body["token"]:
@@ -2356,10 +2398,11 @@ class UpscaleJobs:
                 if not rows:
                     raise ValueError("这组没有低于目标高度的图片")
             self.check()
+            self.publish(phase="preparing", total=len(rows), message="正在检查组件…")
             component = prepare_upscale_component(body.get("folder"), operation == "install",
                                                   lambda msg: self.publish(message=msg), self.check)
             if operation != "start" or not self.tested:
-                self.publish(message="正在用测试图检测显卡和成图尺寸…")
+                self.publish(phase="checking", message="正在用测试图检测显卡和成图尺寸…")
                 self.tested = False
                 probe_upscale(component, self.check)
                 self.tested = True
@@ -2367,20 +2410,25 @@ class UpscaleJobs:
                 message = self.batch(component, rows, body["height"])
             else:
                 message = "组件就绪，显卡试跑和尺寸校验已通过。"
-            self.publish(phase="finished", active=False, message=message)
+            with self.lock:
+                phase = "failed" if self.state["issues"] else "finished"
+                self.state.update(phase=phase, active=False, message=message)
         except UpscaleCancelled:
             self.publish(phase="cancelled", active=False, message="本批已取消，档案保留原图。")
         except Exception as exc:
-            log_event("upscale", operation, "fail", str(exc), logging.WARNING)
-            self.publish(phase="failed", active=False, message=str(exc))
+            reason = self.failure(exc, operation)
+            self.publish(phase="failed", active=False, message=reason)
 
     def batch(self, component, rows, height):
-        prepared, issues = [], []
+        prepared = []
+        failed = 0
         with tempfile.TemporaryDirectory(prefix="pea-upscale-") as temp:
             root = Path(temp)
             for i, row in enumerate(rows):
                 self.check()
-                self.publish(phase="running", total=len(rows), done=i, message=f"正在处理 {row['title']}")
+                title = exchange_reports.report_label(row["title"]) or "未命名作品"
+                self.publish(phase="running", total=len(rows), done=i, current=i + 1, title=title,
+                             message=f"正在处理第 {i + 1} 张 · {title}")
                 try:
                     raw = None
                     with _media_lock:
@@ -2399,15 +2447,19 @@ class UpscaleJobs:
                     path = root / name
                     path.write_bytes(output)
                     prepared.append((row, path, name))
-                except (OSError, ValueError) as exc:
-                    issues.append(f"{row['title']}（{row['width']} × {row['height']}） · {exc}")
-                    self.publish(issues=list(issues))
+                except UpscaleCancelled:
+                    raise
+                except Exception as exc:
+                    self.failure(exc, "start", row, i + 1)
+                    failed = 1
+                    break
             with self.lock:
                 self.check()
-                self.state.update(phase="committing", done=len(rows), message="正在保存并更新轮播绑定…")
-            saved, bindings = commit_upscale(prepared)
+                self.state.update(phase="committing", done=len(prepared), message="正在保存并更新轮播绑定…")
+            saved, bindings = commit_upscale(prepared) if prepared else (0, 0)
         skipped = len(prepared) - saved
-        return f"已高清化 {saved} 张，更新 {bindings} 处绑定。绑定变更跳过 {skipped} 张，失败 {len(issues)} 张。"
+        self.publish(saved=saved, bindings=bindings, skipped=skipped)
+        return f"已高清化 {saved} 张，更新 {bindings} 处绑定。绑定变更跳过 {skipped} 张，失败 {failed} 张。"
 
 
 def validate_bgm(value):

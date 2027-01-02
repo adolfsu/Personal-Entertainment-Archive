@@ -14,6 +14,7 @@ async function runFixture(browser, name, check) {
     windowsHide: true, stdio: ['pipe', 'pipe', 'inherit'],
     env: { ...process.env, PEA_BROWSER_AUTOMATED: '1', PEA_SEARCH_FIXTURE: check === checkSearch ? '1' : '',
       PEA_TMDB_READ_TOKEN: '', PEA_PROVIDER_CONFIG_DIR: path.join(os.tmpdir(), 'config'),
+      PEA_UPSCALE_FIXTURE: check === checkUpscale ? '1' : '',
       PEA_EXCHANGE_FIXTURE: check === checkExchange ? '1' : '',
       PEA_SOURCE_FIXTURE: sources.includes(check) ? check.name : '' },
   });
@@ -31,7 +32,7 @@ async function runFixture(browser, name, check) {
   try {
     const {value: url} = await firstLine;
     assert.ok(url, `${name} fixture failed to start`);
-    if (check === checkWorkUI || check === checkSettingsUI || check === checkExchange) {
+    if (check === checkWorkUI || check === checkSettingsUI || check === checkExchange || check === checkUpscale) {
       const origin = new URL(url).origin;
       await page.context().route('**/*', route => {
         if (new URL(route.request().url()).origin === origin) return route.continue();
@@ -1204,6 +1205,91 @@ async function checkWorkUI(page, url) {
   console.log('PASS：录入步骤、输入法、手填带词、粘贴和可选区、编辑草稿及窄屏 150%');
 }
 
+async function checkUpscale(page, url) {
+  page.setDefaultTimeout(45000);
+  await page.setViewportSize({width:1200, height:840});
+  const origin = new URL(url).origin;
+  const capture = async name => {
+    if (process.env.PEA_UPSCALE_SHOTS) {
+      await page.screenshot({path:path.join(process.env.PEA_UPSCALE_SHOTS, name + '.png')});
+    }
+  };
+  await page.addInitScript(() => {
+    // 监测实际 Web Audio 节点启动，断开输出以免向外播放。
+    window.bells = 0;
+    const start = OscillatorNode.prototype.start;
+    OscillatorNode.prototype.start = function(...args) {
+      window.bells++;
+      this.disconnect();
+      return start.apply(this, args);
+    };
+    Object.defineProperty(navigator, 'clipboard', {value:{writeText:async text => { window.copiedReport = text; }}});
+  });
+  await page.goto(origin);
+  await page.click('#menuBtn');
+  await settingsTab(page, 'media');
+  const progress = page.locator('#upscaleProgress'), sound = page.locator('#upscaleSound');
+  assert.equal(await sound.isChecked(), false);
+  await page.click('#upscaleDetect');
+  await page.waitForSelector('#upscaleProgress[data-phase="checking"]');
+  assert.equal(await page.isVisible('#upscaleBar'), false);
+  assert.equal(await page.textContent('#upscalePercent'), '');
+  assert.match(await page.textContent('#upscaleCount'), /已处理 0 张/);
+  await page.waitForSelector('#upscaleStart:enabled, #upscaleProgress[data-phase="failed"]');
+  assert.ok(await page.isEnabled('#upscaleStart'), await progress.textContent());
+  await sound.check();
+  await page.click('#upscaleStart');
+  await page.waitForFunction(() => document.querySelector('#upscaleBar').max === 4);
+  await page.waitForFunction(() => document.querySelector('#upscaleBar').value >= 2);
+  const midway = await page.locator('#upscaleBar').evaluate(bar => [bar.value, bar.max]);
+  assert.ok(midway[0] > 0 && midway[0] < 4);
+  assert.equal(await page.textContent('#upscalePercent'), (midway[0] * 25) + '%');
+  assert.ok(await page.isEnabled('#upscaleCancel'));
+  assert.equal(await page.isVisible('#upscaleBar'), true);
+  assert.equal(await page.isVisible('#upscaleStart'), false);
+  await capture('PEA-upscale-running');
+  await page.waitForSelector('#upscaleProgress[data-phase="finished"]');
+  assert.equal(await page.textContent('#upscalePercent'), '100%');
+  assert.match(await progress.textContent(), /已保存 4 张/);
+  await page.waitForFunction(() => window.bells === 1);
+  await page.waitForFunction(() => document.querySelector('#upscaleGroups input[value="1080p"]').parentNode.textContent.includes('4 张'));
+  assert.equal(await page.isVisible('#upscaleCancel'), false);
+  assert.equal(await page.isVisible('#upscaleStage'), true);
+  await page.locator('#toast.show').getByText(/高清化完成 · 1080 px/).waitFor();
+  await capture('PEA-upscale-finished');
+  await page.click('#settingsClose2');
+  await page.click('#menuBtn');
+  await settingsTab(page, 'media');
+  assert.equal(await sound.isChecked(), true);
+  await sound.uncheck();
+  await page.selectOption('#upscaleHeight','1440');
+  await page.click('#upscaleStart');
+  await page.waitForSelector('#upscaleProgress[data-phase="running"]');
+  await page.click('#settingsClose');
+  await page.locator('#toast.show').getByText(/高清化完成 · 1440 px/).waitFor();
+  assert.equal(await page.evaluate(() => window.bells), 1);
+  await page.click('#menuBtn');
+  await settingsTab(page, 'media');
+  assert.equal(await sound.isChecked(), false);
+  await sound.check();
+  await page.waitForSelector('#upscaleGroups input[value="1440p"]:checked');
+  await page.selectOption('#upscaleHeight','2160');
+  await page.click('#upscaleStart');
+  await page.waitForSelector('#upscaleProgress[data-phase="failed"]');
+  assert.equal(await page.textContent('#upscalePercent'), '25%');
+  assert.match(await page.textContent('#upscaleStage'), /停在第 2 张/);
+  await page.click('#upscaleCopy');
+  const report = await page.evaluate(() => window.copiedReport);
+  for (const text of ['山间来信','第 2 张','高清化失败','原因','下一步','本地 PEA','批次','回执']) assert.ok(report.includes(text), report);
+  assert.doesNotMatch(report, /模拟上游异常|pea-upscale-|ValueError|[A-Z]:\\/);
+  assert.equal(await page.evaluate(() => window.bells), 1);
+  await page.setViewportSize({width:375,height:812});
+  await checkNarrowModal(page, '#settingsModal', '#settingsClose');
+  const media = page.locator('#settingsPage-media');
+  assert.ok(await media.evaluate(p => p.scrollWidth <= p.clientWidth + 1));
+  console.log('PASS：高清化进度 ' + midway.join('/') + ' → 4/4、完成提醒、音效开关、关闭面板后台提醒、失败定位与脱敏复制、窄屏');
+}
+
 async function checkExchange(page, url) {
   const origin = new URL(url).origin;
   const read = async () => (await page.request.get(origin + '/api/bootstrap')).json();
@@ -1545,6 +1631,7 @@ async function main() {
       'work-ui': ['phase1', checkWorkUI],
       backup: ['phase1', checkBackup],
       exchange: ['phase1', checkExchange],
+      upscale: ['phase1', checkUpscale],
     };
     const selected = process.argv.length > 2 ? process.argv.slice(2) : Object.keys(suites);
     const results = await Promise.allSettled(selected.map(name => runFixture(browser, ...suites[name])));
