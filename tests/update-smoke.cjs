@@ -53,6 +53,62 @@ async function until(fn) {
   throw Error("Timed out waiting for update");
 }
 
+function zipNames(archive) {
+  const script = "import json,sys,zipfile; print(json.dumps(zipfile.ZipFile(sys.argv[1]).namelist()))";
+  const result = cp.spawnSync(python, ["-c", script, archive], {encoding:"utf8", windowsHide:true});
+  assert.equal(result.status, 0, result.stderr);
+  return JSON.parse(result.stdout);
+}
+
+function extractZip(archive, target) {
+  fs.mkdirSync(target, {recursive:true});
+  const script = "import sys,zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])";
+  const result = cp.spawnSync(python, ["-c", script, archive, target], {encoding:"utf8", windowsHide:true});
+  assert.equal(result.status, 0, result.stderr);
+}
+
+async function checkCompletePackage(root) {
+  const dist = path.join(root, "dist"), live = path.join(root, "empty");
+  const env = {...process.env, GRDAG_BASE_DIR:live, GRDAG_PORT:"0", GRDAG_NO_BROWSER:"1",
+    GRDAG_SKIP_PROXY_DETECT:"1", PEA_TMDB_READ_TOKEN:"", PEA_PROVIDER_CONFIG_DIR:path.join(root, "config")};
+  const built = cp.spawnSync(python, ["-B", "update_release.py", "build-full", "--out", dist], {
+    cwd:source, windowsHide:true, encoding:"utf8", env
+  });
+  assert.equal(built.status, 0, built.stderr);
+  const version = versionOf(source);
+  const metadata = JSON.parse(fs.readFileSync(path.join(dist, "pea-full-" + version + ".json"), "utf8"));
+  assert.equal(metadata.packageType, "full");
+  assert.equal(metadata.version, version);
+  const archive = path.join(dist, metadata.package);
+  const names = zipNames(archive);
+  assert.ok(names.includes("pea-full.json"));
+  assert.ok(names.includes("runtime/python/python.exe"));
+  assert.ok(names.includes("娱乐档案.exe"));
+  assert.ok(names.every(name => !/^(data|backups|config|settings)(\/|\.|$)/i.test(name)), names.join("\n"));
+  extractZip(archive, live);
+  assert.equal(fs.existsSync(path.join(live, "data")), false);
+  const control = path.join(live, ".pea-control");
+  const record = path.join(control, "service.json");
+  const child = cp.spawn(path.join(live, "runtime", "python", "python.exe"), ["-B", "server.py"], {
+    cwd:live, windowsHide:true, env
+  });
+  try {
+    const service = await until(() => fs.existsSync(record) && JSON.parse(fs.readFileSync(record, "utf8")));
+    assert.equal(service.pid, child.pid);
+    const response = await fetch("http://127.0.0.1:" + service.port + "/api/bootstrap", {signal:AbortSignal.timeout(5000)});
+    assert.equal(response.status, 200);
+    const snapshot = await response.json();
+    assert.equal(snapshot.version, version);
+    assert.deepEqual(snapshot.works, []);
+    fs.writeFileSync(path.join(control, "stop-" + service.stop), "");
+    await until(() => child.exitCode !== null && !fs.existsSync(record));
+    assert.equal(child.exitCode, 0);
+    console.log("full", version, "empty archive started and stopped");
+  } finally {
+    if (child.exitCode === null) child.kill();
+  }
+}
+
 function copyApp(folder, target) {
   fs.mkdirSync(target);
   for (const name of names) fs.cpSync(path.join(folder, name), path.join(target, name), {recursive:true});
@@ -181,8 +237,20 @@ async function runScenario(browser, root, scenario, expected, installed, target,
   });
   assert.equal(built.status, 0, built.stderr);
   const zip = path.join(dist, "pea-update.zip"), meta = path.join(dist, "pea-update.json");
+  const updateNames = zipNames(zip);
+  assert.ok(updateNames.includes("pea-update.json"));
+  assert.ok(updateNames.every(name => !/^(data|backups|runtime|config|settings)(\/|\.|$)/i.test(name)), updateNames.join("\n"));
+  assert.ok(!updateNames.includes("pea-full.json"));
   if (scenario === "tamper") fs.appendFileSync(zip, Buffer.from([1]));
-  const newVersion = JSON.parse(fs.readFileSync(meta, "utf8")).version;
+  const manifest = JSON.parse(fs.readFileSync(meta, "utf8"));
+  const newVersion = versionOf(incoming);
+  assert.equal(manifest.version, newVersion);
+  if (target === source) {
+    const suffix = "/releases/download/v" + newVersion + "/pea-update.zip";
+    assert.equal(manifest.packageType, "update");
+    assert.equal(manifest.downloadUrl, "https://github.com/adolfsu/Personal-Entertainment-Archive" + suffix);
+    assert.equal(manifest.mirrorDownloadUrl, "https://cnb.cool/adolfsu/Personal-Entertainment-Archive/-" + suffix);
+  }
   const program = [...names, "archive_core"];
   const hadModules = fs.existsSync(path.join(live, "archive_core"));
   const original = contents(live, program);
@@ -291,7 +359,7 @@ async function runScenario(browser, root, scenario, expected, installed, target,
       assert.notEqual(final.instance, first.instance);
       assert.deepEqual(fs.readFileSync(path.join(job, "runner.py")), original.get("update_release.py"));
       // 等待设置页自动重载，确认安装或回退后的脚本能真正启动并检索原档案。
-      await page.waitForFunction(expectedVersion => S.version === expectedVersion &&
+      await page.waitForFunction(expectedVersion => typeof S !== "undefined" && S.version === expectedVersion &&
         S.works.some(work => work.id === "w") && !document.querySelector("#updateCheck")?.isConnected, version);
       await page.locator("#searchInput").fill("跨版本作品");
       await page.locator('#searchDropdown [data-drop-id="w"]').waitFor();
@@ -341,6 +409,9 @@ function cleanup(temp, root) {
   const browser = await chromium.launch({channel:"msedge", headless:true});
   try {
     const temp = fs.realpathSync(os.tmpdir());
+    const firstInstall = fs.mkdtempSync(path.join(temp, "pea-update-smoke-full-"));
+    try { await checkCompletePackage(firstInstall); }
+    finally { cleanup(temp, firstInstall); }
     let previous;
     for (const [installed, target] of stages) {
       for (const [scenario, expected] of scenariosFor(installed, target)) {

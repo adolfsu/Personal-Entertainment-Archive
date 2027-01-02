@@ -1,4 +1,4 @@
-"""Build and install versioned program-only update packages."""
+"""Build first-install and update packages, and install program-only updates."""
 
 import argparse
 import hashlib
@@ -25,6 +25,8 @@ GITHUB = "https://github.com/adolfsu/Personal-Entertainment-Archive"
 CNB = "https://cnb.cool/adolfsu/Personal-Entertainment-Archive"
 METADATA = "pea-update.json"
 PACKAGE = "pea-update.zip"
+FULL_PACKAGE_PREFIX = "pea-full"
+FULL_MARKER = "pea-full.json"
 FORMAT = 1
 MAX_JSON = 32 * 1024
 MAX_PACKAGE = 32 * 1024 * 1024
@@ -32,6 +34,8 @@ MAX_CONTENT = 64 * 1024 * 1024
 REQUIRED = ("server.py", "update_release.py", "VERSION", "web")
 DOCS = ("启动.bat", "README.md", "使用说明.md", "CHANGELOG.md", "发布说明.md")
 DESKTOP = ("desktop.ps1", "启动命令行.bat")
+DESKTOP_BINARY = "娱乐档案.exe"
+DESKTOP_ICON = "desktop.ico"
 # v1.21.0 先发布更新器，后续版本再随包提供独立的后端模块目录。
 MODULE_DIR = "archive_core"
 MODULE_FILE = re.compile(rf"{MODULE_DIR}/[a-z_][a-z0-9_]*[.]py")
@@ -59,12 +63,20 @@ def validate_release(value):
     if not isinstance(value, dict) or value.get("format") != FORMAT:
         raise UpdateError("无法识别发布清单")
     version_key(value.get("version"))
+    if value.get("packageType", "update") != "update":
+        raise UpdateError("发布清单不是自动更新包")
+    urls = download_urls(value["version"])
+    for field, url in urls.items():
+        if field in value and value[field] != url:
+            raise UpdateError("发布清单中的更新包地址与官方仓库或版本不一致")
     if (type(value.get("archiveSchema")) is not int or
             type(value.get("bytes")) is not int or not 0 < value["bytes"] <= MAX_PACKAGE or
             not re.fullmatch(r"[a-f0-9]{64}", str(value.get("sha256", ""))) or
             not isinstance(value.get("notes", ""), str)):
         raise UpdateError("发布清单缺少有效的档案格式、大小或校验值")
-    return {key: value.get(key, "") for key in ("format", "version", "archiveSchema", "bytes", "sha256", "notes")}
+    release = {key: value.get(key, "") for key in ("format", "version", "archiveSchema", "bytes", "sha256", "notes")}
+    release.update(packageType="update", **urls)
+    return release
 
 
 def is_safe_download(url, hosts=GITHUB_HOSTS):
@@ -89,13 +101,19 @@ def open_release(url, hosts=GITHUB_HOSTS):
     return build_opener(ReleaseRedirect(hosts)).open(Request(url, headers={"User-Agent": "PEA-Updater"}), timeout=12)
 
 
+def download_urls(version):
+    suffix = f"/download/v{version}/{PACKAGE}"
+    return {"downloadUrl": f"{GITHUB}/releases{suffix}",
+            "mirrorDownloadUrl": f"{CNB}/-/releases{suffix}"}
+
+
 def release_source(release):
     """下载包时沿用取清单时的那个源，避免两边版本不同导致校验失败。"""
     name = release.get("source")
     for source_name, base, hosts in SOURCES:
         if source_name == name:
             return base, hosts
-    return GITHUB, GITHUB_HOSTS
+    return SOURCES[0][1:]
 
 
 def fetch_release():
@@ -212,7 +230,8 @@ def unpack_package(package, target, release):
 
 def download_package(release, path):
     base, hosts = release_source(release)
-    url = f"{base}/download/v{release['version']}/{PACKAGE}"
+    field = "mirrorDownloadUrl" if release.get("source") == "CNB" else "downloadUrl"
+    url = release.get(field) or f"{base}/download/v{release['version']}/{PACKAGE}"
     with open_release(url, hosts) as source, path.open("xb") as output:
         count = 0
         while True:
@@ -621,12 +640,15 @@ def sync_versions(base, out=None):
         raise
 
 
-def build_package(base, out, schema, *, refresh=False):
-    # 兼容只含后端与网页的程序副本。源码构建同时核对桌面版本。
-    version = check_versions(base, None if refresh else out, desktop=(base / 'desktop').exists())
-    manifest = {"format": FORMAT, "version": version, "archiveSchema": schema}
-    out.mkdir(parents=True, exist_ok=True)
-    package = out / PACKAGE
+def release_notes(base, version):
+    notes = (base / "CHANGELOG.md").read_text(encoding="utf-8-sig")
+    sections = re.split(r"^## ", notes, flags=re.MULTILINE)
+    current = next((text for text in sections[1:] if text.startswith(f"[{version}]")), "")
+    return current.partition("\n")[2].strip()[:3000]
+
+
+def program_files(base):
+    """Return the source files allowed in an update package."""
     files = [base / name for name in (*REQUIRED, *DOCS) if name != "web"]
     files.extend(base / name for name in DESKTOP if (base / name).is_file())
     modules = base / MODULE_DIR
@@ -638,37 +660,121 @@ def build_package(base, out, schema, *, refresh=False):
         raise UpdateError("web 目录不能是链接")
     files.extend(sorted(path for path in (base / "web").rglob("*") if path.is_file()
                         and not re.fullmatch(r"[.]pea-check-[a-f0-9]{32}[.]tmp", path.name)))
+    selected = {}
+    for path in files:
+        name = path.relative_to(base).as_posix()
+        if not allowed_file(name) or linked(path) or not path.is_file():
+            raise UpdateError(f"无法打包：{name}")
+        selected[name] = path
+    return selected
+
+
+def build_package(base, out, schema, *, refresh=False):
+    # 兼容只含后端与网页的程序副本。源码构建同时核对桌面版本。
+    version = check_versions(base, None if refresh else out, desktop=(base / 'desktop').exists())
+    # 格式 1 的旧客户端逐字段比对包内清单，扩展字段只放在外部发布清单。
+    manifest = {"format": FORMAT, "version": version, "archiveSchema": schema}
+    out.mkdir(parents=True, exist_ok=True)
+    package = out / PACKAGE
+    files = program_files(base)
     with tempfile.TemporaryDirectory(dir=out) as temp:
         temp = Path(temp)
         candidate = temp / PACKAGE
         with zipfile.ZipFile(candidate, "w", zipfile.ZIP_DEFLATED) as archive:
             archive.writestr(METADATA, json.dumps(manifest))
-            for path in files:
-                name = path.relative_to(base).as_posix()
-                if not allowed_file(name) or linked(path):
-                    raise UpdateError(f"无法打包：{name}")
+            for name, path in files.items():
                 archive.write(path, name)
-        notes = (base / "CHANGELOG.md").read_text(encoding="utf-8-sig")
-        sections = re.split(r"^## ", notes, flags=re.MULTILINE)
-        current = next((text for text in sections[1:] if text.startswith(f"[{version}]")), "")
-        release = dict(manifest, sha256=digest_file(candidate), bytes=candidate.stat().st_size,
-                       notes=current.partition("\n")[2].strip()[:3000])
+        release = dict(manifest, packageType="update", **download_urls(version),
+                       sha256=digest_file(candidate), bytes=candidate.stat().st_size,
+                       notes=release_notes(base, version))
         unpack_package(candidate, temp / "verify", validate_release(release))
         write_json(temp / METADATA, release)
-        # 清单被占用时恢复上一份 ZIP，使后续校验和重试仍有完整的一对文件。
-        previous = temp / 'previous.zip'
-        if package.exists():
-            shutil.copyfile(package, previous)
-        os.replace(candidate, package)
-        try:
-            os.replace(temp / METADATA, out / METADATA)
-        except OSError:
-            if previous.exists():
-                os.replace(previous, package)
-            else:
-                package.unlink()
-            raise
+        _replace_pair(candidate, package, out / METADATA)
     return out
+
+
+def _replace_pair(candidate, package, metadata):
+    # 清单被占用时恢复上一份 ZIP，使后续校验和重试仍有完整的一对文件。
+    previous = candidate.parent / "previous.zip"
+    if package.exists():
+        shutil.copyfile(package, previous)
+    os.replace(candidate, package)
+    try:
+        os.replace(candidate.parent / metadata.name, metadata)
+    except OSError:
+        if previous.exists():
+            os.replace(previous, package)
+        else:
+            package.unlink()
+        raise
+
+
+def _add_runtime(archive, source):
+    """只分发便携 Python，排除 runtime 下其他应用和运行时数据。"""
+    if not source.exists() or linked(source):
+        raise UpdateError("完整包缺少独立的 runtime.zip 或 runtime/python 运行环境")
+    seen = set()
+    if source.is_dir():
+        python = source / "python"
+        if not python.is_dir() or linked(python):
+            raise UpdateError("完整包缺少独立的 runtime/python 目录")
+        for path in sorted(python.rglob("*")):
+            if linked(path):
+                raise UpdateError(f"完整包的 runtime 路径不能是链接：{path.relative_to(source)}")
+            if path.is_file():
+                name = "runtime/" + path.relative_to(source).as_posix()
+                archive.write(path, name)
+                seen.add(name.casefold())
+    else:
+        with zipfile.ZipFile(source) as runtime:
+            for info in runtime.infolist():
+                if info.is_dir():
+                    continue
+                name = info.filename.replace("\\", "/")
+                kind = stat.S_IFMT(info.external_attr >> 16)
+                if (kind not in (0, stat.S_IFREG) or not name.startswith("runtime/python/") or
+                        name.casefold() in seen or ":" in name or
+                        any(not part.rstrip(". ") for part in name.split("/"))):
+                    raise UpdateError("完整包的运行环境 ZIP 含有不安全路径或重复文件")
+                seen.add(name.casefold())
+                with runtime.open(info) as src, archive.open(name, "w") as dst:
+                    shutil.copyfileobj(src, dst)
+    if "runtime/python/python.exe" not in seen:
+        raise UpdateError("完整包缺少 runtime/python/python.exe")
+
+
+def build_full_package(base, out, schema, *, runtime_source=None, desktop_exe=None):
+    """Build a self-contained first-install archive without user data."""
+    base = Path(base)
+    out = Path(out)
+    version = check_versions(base, None, desktop=(base / "desktop").exists())
+    executable = Path(desktop_exe) if desktop_exe else base / DESKTOP_BINARY
+    files = program_files(base)
+    for name, path in ((DESKTOP_ICON, base / DESKTOP_ICON), (DESKTOP_BINARY, executable)):
+        if not path.is_file() or linked(path):
+            raise UpdateError(f"完整包缺少普通文件：{name}")
+        files[name] = path
+    runtime = Path(runtime_source) if runtime_source else base / "runtime.zip"
+    if runtime_source is None and not runtime.exists():
+        runtime = base / "runtime"
+    out.mkdir(parents=True, exist_ok=True)
+    package = out / f"{FULL_PACKAGE_PREFIX}-{version}.zip"
+    metadata = out / f"{FULL_PACKAGE_PREFIX}-{version}.json"
+    marker = {"format": FORMAT, "version": version, "archiveSchema": schema,
+              "packageType": "full", "runtime": "bundled"}
+    with tempfile.TemporaryDirectory(dir=out) as temp:
+        temp = Path(temp)
+        candidate = temp / package.name
+        with zipfile.ZipFile(candidate, "w", zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr(FULL_MARKER, json.dumps(marker, ensure_ascii=False))
+            for name, path in files.items():
+                archive.write(path, name)
+            _add_runtime(archive, runtime)
+        release = dict(marker, package=package.name, bytes=candidate.stat().st_size,
+                       sha256=digest_file(candidate), notes=release_notes(base, version))
+        write_json(temp / metadata.name, release)
+        _replace_pair(candidate, package, metadata)
+    return package, metadata
 
 
 def main():
@@ -680,6 +786,10 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     build = commands.add_parser("build")
     build.add_argument("--out", type=Path, required=True)
+    full = commands.add_parser("build-full")
+    full.add_argument("--out", type=Path, required=True)
+    full.add_argument("--runtime", type=Path)
+    full.add_argument("--desktop-exe", type=Path)
     for action in ("sync-version", "check-version"):
         commands.add_parser(action).add_argument("--out", type=Path)
     commands.add_parser("apply")
@@ -696,10 +806,17 @@ def main():
             if out is not None and not (out / METADATA).is_file():
                 raise UpdateError(f"指定目录缺少更新清单 {out / METADATA}")
             print("版本一致", check_versions(here, out or here / "dist"))
+        elif args.command == "build-full":
+            from archive_core.schema import LIB_VERSION
+            package, metadata = build_full_package(here, out, LIB_VERSION,
+                                                   runtime_source=args.runtime,
+                                                   desktop_exe=args.desktop_exe)
+            print(package)
+            print(metadata)
         else:
             from archive_core.schema import LIB_VERSION
             print(build_package(here, out, LIB_VERSION))
-    except (UpdateError, OSError, UnicodeError) as exc:
+    except (UpdateError, OSError, UnicodeError, zipfile.BadZipFile) as exc:
         parser.exit(1, f"{exc}\n")
 
 

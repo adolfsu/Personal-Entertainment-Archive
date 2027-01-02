@@ -6,6 +6,7 @@ import zipfile
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+import release as publisher
 import update_release as updater
 
 
@@ -96,6 +97,7 @@ class TestUpdateRelease(unittest.TestCase):
         self.assertIn(b'name = "lib"\nversion = "1.9.0"', (desktop / 'Cargo.lock').read_bytes())
         release = updater.validate_release(updater.read_json(out / updater.METADATA))
         self.assertEqual(release['version'], '1.10.0')
+        self.assertTrue(updater.read_json(out / updater.METADATA)['downloadUrl'].endswith('/v1.10.0/pea-update.zip'))
         updater.unpack_package(out / updater.PACKAGE, self.base / 'verified', release)
         updater.write_json(out / updater.METADATA, dict(release, version='1.10.0-dev'))
         with self.assertRaisesRegex(updater.UpdateError, r'pea-update.json.*1.10.0-dev'):
@@ -189,6 +191,80 @@ class TestUpdateRelease(unittest.TestCase):
         self.assertEqual(updater.digest_file(output / updater.PACKAGE), release["sha256"])
         self.assertEqual(updater.read_json(output / updater.METADATA), release)
 
+    def test_manifest_addresses_and_legacy_format_one_installer(self):
+        (self.base / "CHANGELOG.md").write_text("## [1.9.0] current\nnew\n## [1.8.0]\nold", encoding="utf-8")
+        output = updater.build_package(self.base, self.base / "dist", 2)
+        release = updater.read_json(output / updater.METADATA)
+        self.assertEqual(release["packageType"], "update")
+        self.assertEqual(release["notes"], "new")
+        self.assertEqual(release["downloadUrl"], f"{updater.GITHUB}/releases/download/v1.9.0/pea-update.zip")
+        self.assertEqual(release["mirrorDownloadUrl"], f"{updater.CNB}/-/releases/download/v1.9.0/pea-update.zip")
+        self.assertEqual(updater.validate_release(release), release)
+        with zipfile.ZipFile(output / updater.PACKAGE) as archive:
+            self.assertEqual(json.loads(archive.read(updater.METADATA)),
+                             {"format": 1, "version": "1.9.0", "archiveSchema": 2})
+        for url in (release["mirrorDownloadUrl"], release["downloadUrl"].replace("1.9.0", "1.8.0"),
+                    "https://github.com/other/repo/releases/download/v1.9.0/pea-update.zip"):
+            with self.subTest(url=url), self.assertRaises(updater.UpdateError):
+                updater.validate_release(dict(release, downloadUrl=url))
+
+    def add_full_package_files(self):
+        runtime = self.base / "runtime" / "python"
+        runtime.mkdir()
+        (runtime / "python.exe").write_bytes(b"runtime fixture")
+        (self.base / updater.DESKTOP_BINARY).write_bytes(b"desktop fixture")
+        (self.base / updater.DESKTOP_ICON).write_bytes(b"icon fixture")
+
+    def test_full_package_contains_runtime_and_desktop_but_no_user_data(self):
+        self.add_full_package_files()
+        package, metadata = updater.build_full_package(self.base, self.base / "dist", 2)
+        release = updater.read_json(metadata)
+        self.assertEqual(release["packageType"], "full")
+        self.assertEqual(release["sha256"], updater.digest_file(package))
+        with self.assertRaises(updater.UpdateError):
+            updater.validate_release(release)
+        with zipfile.ZipFile(package) as archive:
+            names = archive.namelist()
+        self.assertIn(updater.FULL_MARKER, names)
+        self.assertIn("runtime/python/python.exe", names)
+        self.assertNotIn("runtime/keep", names)
+        self.assertIn(updater.DESKTOP_BINARY, names)
+        self.assertTrue(all(not name.startswith(("data/", "backups/", "config/")) for name in names))
+        self.assertNotIn(updater.METADATA, names)
+
+    def test_full_package_rejects_missing_python_or_invalid_runtime_zip(self):
+        self.add_full_package_files()
+        out = self.base / "dist"
+        for name in ("runtime/python/Lib/only.py", "runtime/python/../private", "runtime/config.json"):
+            with zipfile.ZipFile(self.base / "runtime.zip", "w") as archive:
+                archive.writestr(name, b"fixture")
+            with self.subTest(name=name), self.assertRaises(updater.UpdateError):
+                updater.build_full_package(self.base, out, 2)
+            self.assertFalse(list(out.glob("pea-full-*")))
+
+    def test_publishing_checks_version_and_both_archives_before_running_commands(self):
+        self.add_desktop()
+        self.add_full_package_files()
+        (self.base / "CHANGELOG.md").write_text("## [1.9.0]\nnew\n## [1.8.0]\nold", encoding="utf-8")
+        out = updater.build_package(self.base, self.base / "dist", 2)
+        package, metadata = updater.build_full_package(self.base, out, 2)
+        with patch.object(publisher, "ROOT", self.base), patch.object(publisher, "run", return_value=b"") as run, \
+                patch.object(publisher.shutil, "which", return_value="gh"):
+            with self.assertRaises(RuntimeError):
+                publisher.publish_release(out, "v1.8.0")
+            run.assert_not_called()
+            publisher.publish_release(out, "v1.9.0")
+            push, create = run.call_args_list[-2:]
+            self.assertEqual(push.args[0][-1], "HEAD:refs/tags/v1.9.0")
+            self.assertEqual(create.args[0][:4], ["gh", "release", "create", "v1.9.0"])
+            self.assertEqual(create.kwargs["input"], b"new")
+            self.assertEqual(create.args[0][-4:], [out / updater.PACKAGE, out / updater.METADATA, package, metadata])
+            run.reset_mock()
+            package.write_bytes(b"modified")
+            with self.assertRaises(RuntimeError):
+                publisher.publish_release(out, "v1.9.0")
+            run.assert_not_called()
+
     def test_integrity_and_path_whitelist_checked_before_extraction(self):
         package = self.base / updater.PACKAGE
         with zipfile.ZipFile(package, "w") as archive:
@@ -241,6 +317,16 @@ class TestUpdateRelease(unittest.TestCase):
 
         with patch.object(updater, "open_release", side_effect=not_found):
             self.assertIsNone(updater.fetch_release())
+
+    def test_download_package_uses_manifest_address_for_selected_source(self):
+        release = dict(version="1.10.1", bytes=7, **updater.download_urls("1.10.1"))
+        for source, field, hosts in (("GitHub", "downloadUrl", updater.GITHUB_HOSTS),
+                                     ("CNB", "mirrorDownloadUrl", updater.CNB_HOSTS)):
+            target = self.base / (source + ".zip")
+            with patch.object(updater, "open_release", return_value=io.BytesIO(b"package")) as opened:
+                updater.download_package(dict(release, source=source), target)
+            opened.assert_called_once_with(release[field], hosts)
+            self.assertEqual(target.read_bytes(), b"package")
 
     def test_state_replace_retries_transient_reader_conflict(self):
         root = updater.state_dir(self.base)

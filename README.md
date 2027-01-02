@@ -61,7 +61,7 @@
 
 ### 方式一：带便携运行时（推荐给"拷走就能用"的场景）
 
-把源码构建出的 `娱乐档案.exe` 放在项目根目录，并放入 `runtime\python\python.exe`（Windows 便携版 Python），即可双击运行，无需安装 Python。桌面版使用 WebView2 显示档案页面，并在关闭窗口时结束它启动的本地服务；`启动.bat` 是同一入口。源码仓库不包含生成的 exe。
+首次安装请从 GitHub Release 下载 `pea-full-<版本>.zip`，解压到空目录后双击 `娱乐档案.exe`。完整包自带便携 Python。`pea-update.zip` 只供已有安装的更新器使用。桌面版使用 WebView2 显示档案页面，并在关闭窗口时结束它启动的本地服务；`启动.bat` 是同一入口。源码仓库不包含生成的 exe。
 
 桌面窗口会先显示启动页，后台服务就绪后自动打开档案网页。可在「档案」菜单或「设置 → 关于与更新」查看服务状态、重启或停止服务、打开项目目录与日志。关闭桌面窗口会结束本次启动的服务及其子进程；默认端口被其他程序占用时不会接管该服务。
 
@@ -238,6 +238,8 @@ python -B update_release.py check-version
 同步会更新 `desktop/Cargo.toml`、`desktop/Cargo.lock` 里的应用版本、`desktop/tauri.conf.json` 和 `web/index.html` 每个本地静态资源的 `v` 参数。桌面构建和更新包打包都使用同一套校验，出错时会指出文件、实际值和期望值。
 
 打包器从 `VERSION` 生成外部清单和 ZIP 内的 `pea-update.json`。默认检查 `dist/` 已有产物，同步时会一起重建更新包和清单，保证大小和摘要配套。首次打包或指定其他目录，可用 `python -B update_release.py sync-version --out dist` 直接生成，再用 `python -B update_release.py check-version --out dist` 核对。
+
+正式发布使用统一入口 `python -B release.py build --out dist`。它会同步版本、运行一键检查、构建桌面版，并同时生成 `pea-update.zip` 老用户更新包和含便携 Python 运行环境的 `pea-full-<版本>.zip` 首次安装完整包。更新清单包含 GitHub 主下载地址、CNB 镜像地址、大小、SHA-256 和当前版本说明。两个包都只从程序白名单构建，不包含档案、备份、运行配置或凭据。完整包可在空目录直接启动，更新包只供已有安装目录的更新器使用。
 
 ## 更新记录
 
