@@ -132,7 +132,7 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
     serde_json::from_slice(&bytes).ok()
 }
 
-fn update_busy(base: &Path) -> bool {
+fn update_busy(base: &Path, ready: bool) -> bool {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct State {
@@ -147,7 +147,8 @@ fn update_busy(base: &Path) -> bool {
         .unwrap_or_default()
         .as_secs();
     let age = now.saturating_sub(state.updated_at);
-    (state.phase == "restarting" && age < 210) || (state.phase == "downloading" && age < 600)
+    (state.phase == "restarting" && age < 210)
+        || (ready && state.phase == "downloading" && age < 600)
 }
 
 fn socket() -> io::Result<TcpStream> {
@@ -344,9 +345,15 @@ pub fn supervise(app: AppHandle, window: WebviewWindow, base: PathBuf, rx: Recei
     let mut service = launch(&window, &base);
     let mut pending_quit = false;
     loop {
-        match rx.recv_timeout(TICK) {
+        let event = rx.recv_timeout(TICK);
+        // A ready package may be applied before the first page is shown. Keep the
+        // installer and both startup attempts in the desktop job until validated.
+        let busy = service
+            .as_ref()
+            .is_some_and(|s| update_busy(&base, s.ready));
+        match event {
             Ok(Control::ForceQuit) => {
-                if update_busy(&base) && service.as_ref().is_some_and(|s| s.ready) {
+                if busy {
                     pending_quit = true;
                 } else {
                     if let Some(s) = service.take() {
@@ -360,7 +367,7 @@ pub fn supervise(app: AppHandle, window: WebviewWindow, base: PathBuf, rx: Recei
                 pending_quit = true
             }
             Ok(Control::Restart) if !pending_quit => {
-                if update_busy(&base) && service.as_ref().is_some_and(|s| s.ready) {
+                if busy {
                     notice("程序正在更新，请等待当前更新完成。");
                 } else {
                     let _ = window.navigate(LOADING.parse().unwrap());
@@ -371,7 +378,7 @@ pub fn supervise(app: AppHandle, window: WebviewWindow, base: PathBuf, rx: Recei
                 }
             }
             Ok(Control::Stop) if !pending_quit => {
-                if update_busy(&base) && service.as_ref().is_some_and(|s| s.ready) {
+                if busy {
                     notice("程序正在更新，请等待当前更新完成。");
                 } else {
                     let _ = window.navigate(LOADING.parse().unwrap());
@@ -383,7 +390,7 @@ pub fn supervise(app: AppHandle, window: WebviewWindow, base: PathBuf, rx: Recei
             }
             _ => {}
         }
-        if pending_quit && (!update_busy(&base) || service.as_ref().is_none_or(|s| !s.ready)) {
+        if pending_quit && !busy {
             if let Some(s) = service.take() {
                 s.stop(&base, false);
             }
@@ -393,6 +400,9 @@ pub fn supervise(app: AppHandle, window: WebviewWindow, base: PathBuf, rx: Recei
         let Some(s) = &mut service else {
             continue;
         };
+        if busy && !s.ready {
+            continue;
+        }
         if s.refresh(&base) {
             if !s.ready {
                 s.ready = true;
@@ -401,7 +411,7 @@ pub fn supervise(app: AppHandle, window: WebviewWindow, base: PathBuf, rx: Recei
             }
         } else {
             let exit = s.child.try_wait().ok().flatten();
-            if s.ready && (exit.is_some_and(|e| e.code() == Some(75)) && update_busy(&base)) {
+            if s.ready && exit.is_some_and(|e| e.code() == Some(75)) && busy {
                 continue;
             }
             // The program-only updater may take over the original Python child. Any replacement

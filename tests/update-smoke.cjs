@@ -5,6 +5,7 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const cp = require("node:child_process");
+const { createHash } = require("node:crypto");
 const { chromium } = require(process.env.PEA_PLAYWRIGHT || "playwright");
 const source = path.resolve(__dirname, "..");
 const versionOf = folder => fs.readFileSync(path.join(folder, "VERSION"), "utf8").trim();
@@ -134,7 +135,8 @@ function contents(folder, entries) {
 
 function seedArchive(live) {
   const library = {version:2, works:[{id:"w", title:"跨版本作品", category:"book", rating:8,
-    cover:"covers/sample.jpg", extra:{旧字段:"保留"}}], series:[]};
+    cover:"covers/sample.jpg", experiences:[{date:"2020-05-02", content:"升级前的阅读记录"}],
+    extra:{旧字段:"保留"}}], series:[]};
   for (const [name, data] of [
     ["data/library.json", JSON.stringify(library, null, 2)],
     ["data/covers/sample.jpg", "cover fixture"], ["data/audio/sample.mp3", "music fixture"],
@@ -158,6 +160,25 @@ function prepareRelease(incoming, scenario, simulate) {
     fs.writeFileSync(path.join(incoming, "CHANGELOG.md"), "## [" + next + "]\n本次修复预览 <测试>\n");
     const index = path.join(incoming, "web/index.html");
     fs.writeFileSync(index, fs.readFileSync(index, "utf8").replaceAll("?v=" + current, "?v=" + next));
+    if (scenario === "health-failure") {
+      const server = path.join(incoming, "server.py");
+      const code = fs.readFileSync(server, "utf8");
+      assert.ok(code.includes("httpd.archive_ready = work_count"));
+      fs.writeFileSync(server, code.replace("httpd.archive_ready = work_count", "httpd.archive_ready = False and work_count"));
+    }
+    if (scenario === "success") {
+      // 仅在模拟新版中替换坚果云网络传输，实际执行同步检查、回执及镜像生成逻辑。
+      const script = path.join(incoming, "server.py");
+      const stub = [
+        'from types import SimpleNamespace',
+        'from pathlib import Path',
+        'sink = Path(os.environ["PEA_TEST_EXCHANGE"])',
+        '_exchange.config.client = lambda: SimpleNamespace(destination="fixture", ensure=lambda: None,',
+        '    list_bundles=lambda: [], upload=lambda name, data: (sink / name).write_bytes(data))',
+      ].join("\n");
+      const main = 'if __name__ == "__main__":';
+      fs.writeFileSync(script, fs.readFileSync(script, "utf8").replace(main, stub + "\n" + main));
+    }
     return;
   }
   if (["success", "tamper", "state-retry", "missing-schema"].includes(scenario)) return;
@@ -203,6 +224,10 @@ const fixtureServer = [
   '    return file.open("rb")',
   'if os.environ["PEA_SMOKE_CURRENT"] == "1":',
   '    u.open_release = local_release',
+  '    config = server._exchange.config.path',
+  '    config.parent.mkdir(parents=True, exist_ok=True)',
+  '    config.write_text(json.dumps(dict(url="https://dav.invalid/", account="test@example.invalid", folder="Test-Sync")))',
+  '    (config.parent / "credential.fixture").write_bytes(b"placeholder")',
   'else:',
   '    u.fetch_release = lambda: json.loads(meta.read_bytes())',
   '    u.download_package = lambda release, path: shutil.copyfile(package, path)',
@@ -337,16 +362,101 @@ async function checkDownload(page, origin, request, scenario, dist, live, manife
   }
 }
 
+function checksums(root, names) {
+  return new Map([...contents(root, names)].map(([name, data]) => [name, createHash("sha256").update(data).digest("hex")]));
+}
+
+async function restartReady({page, live, root, incoming, isolated, first, child, control, readService,
+                             scenario, program, original, preserved, manifest, request, origin}) {
+  const updates = path.join(live, ".pea-updates");
+  const state = () => JSON.parse(fs.readFileSync(path.join(updates, "state.json"), "utf8"));
+  const work = path.join(updates, state().job);
+  const archive = checksums(live, preserved), config = checksums(root, ["config"]);
+  assert.ok([...config.keys()].some(name => name.endsWith("jianguoyun.json")));
+  fs.writeFileSync(path.join(control, "stop-" + first.stop), "");
+  await until(() => child.exitCode !== null);
+  const exchange = fs.mkdtempSync(path.join(root, "sync-"));
+  const fault = [
+    "import os, server",
+    "from pathlib import Path",
+    "replace = os.replace",
+    "def fail_midway(src, dst):",
+    '    if Path(src).parent.name == "new" and Path(src).name == "web":',
+    '        assert Path("server.py").is_file() and Path("VERSION").read_text().strip() != server.VERSION',
+    '        Path("fault-confirmed").touch()',
+    '        raise PermissionError("fixture")',
+    "    return replace(src, dst)",
+    "os.replace = fail_midway",
+    "raise SystemExit(server.main() or 0)",
+  ].join("\n");
+  const entry = scenario === "move-failure" ? ["-c", fault] : ["server.py"];
+  const launcher = cp.spawn(python, ["-B", ...entry], {cwd:live, windowsHide:true, stdio:"ignore",
+    env:{...isolated, GRDAG_BASE_DIR:live, GRDAG_PORT:String(first.port), PEA_TEST_EXCHANGE:exchange}});
+  try {
+    const done = await until(() => ["installed", "rolled-back", "failed"].includes(state().phase) && state());
+    const success = scenario === "success";
+    assert.equal(done.phase, success ? "installed" : "rolled-back", done.message);
+    const version = success ? manifest.version : first.version;
+    const active = readService();
+    assert.equal(active.instance, done.job);
+    assert.equal(active.port, first.port);
+    assert.notEqual(active.pid, first.pid);
+    const snapshot = await request("/api/bootstrap");
+    assert.equal(snapshot.version, version);
+    assert.equal(snapshot.versionStale, false);
+    assert.equal(snapshot.dataState, "normal");
+    assert.equal(snapshot.works[0].title, "跨版本作品");
+    assert.equal(snapshot.works[0].experiences[0].content, "升级前的阅读记录");
+    assert.equal((await request("/api/exchange/config")).folder, "Test-Sync");
+    assert.deepEqual(checksums(live, preserved), archive);
+    assert.deepEqual(checksums(root, ["config"]), config);
+    assert.deepEqual(contents(live, program), success ? contents(incoming, program) : original);
+    // 新版成功启动时模拟无发布；回退后验证服务优先返回错误报告。
+    if (success) {
+      await page.route("**/api/update/check?startup=1", route => route.fulfill({json:{ok:true, status:"skipped"}}));
+    }
+    await page.reload();
+    await page.waitForFunction(v => typeof S !== "undefined" && S.version === v && S.works.length === 1, version);
+    assert.ok((await page.locator("#brandSub").textContent()).includes(version));
+    if (success) {
+      assert.deepEqual(contents(path.join(work, "previous"), program), original);
+      const sync = await fetch(origin + "/api/exchange/check", {method:"POST", body:"{}",
+        headers:{Origin:origin, "Content-Type":"application/json"}}).then(response => response.json());
+      assert.ok(sync.ok && sync.mirrorUploaded, sync.error || JSON.stringify(sync.errors));
+      const mirror = fs.readdirSync(exchange).find(name => name.startsWith("mirror_snapshot_"));
+      assert.equal(JSON.parse(fs.readFileSync(path.join(exchange, mirror))).works[0].title, "跨版本作品");
+    } else {
+      await page.locator("#toast").getByText(/已恢复上一版/).waitFor();
+      if (scenario === "move-failure") assert.ok(fs.existsSync(path.join(live, "fault-confirmed")));
+      assert.equal(done.report.operation, scenario === "move-failure" ? "替换程序文件" : "新版启动自检");
+      assert.ok(!JSON.stringify(done.report).includes(root));
+      await page.locator("#menuBtn").click();
+      await page.locator('[data-settings-tab="about"]').click();
+      await page.locator("#updateIssueDetails").getByText(/已回退/).waitFor();
+    }
+    console.log(scenario, done.phase, version, "matching SHA-256 files", archive.size, "config", config.size);
+  } finally {
+    if (fs.existsSync(path.join(control, "service.json"))) fs.writeFileSync(path.join(control, "stop-" + readService().stop), "");
+    await until(() => launcher.exitCode !== null);
+  }
+}
+
 async function runScenario(browser, root, scenario, expected, installed, target, previous) {
   const oldVersion = versionOf(installed);
   const live = previous?.live || path.join(root, "live");
   const incoming = path.join(root, "release"), dist = path.join(root, "dist");
   if (!previous) copyApp(installed, live);
+  if (installed === target && ["move-failure", "health-failure"].includes(scenario)) {
+    // 即便回退检查分支发生回归，也禁止测试副本访问实际发布源。
+    fs.appendFileSync(path.join(live, "update_release.py"),
+      "\nif os.environ.get('PEA_UPDATE_INSTANCE'):\n    fetch_release = lambda: None\n");
+  }
   copyApp(target, incoming);
   prepareRelease(incoming, scenario, installed === target);
   const entry = scenario === "missing-schema" ? ["-c", omitSchema] : ["update_release.py"];
   // 构建、安装、回退只沿用临时根直接子目录或当前场景的配置，绝不继承用户令牌。
-  const isolated = {...process.env, PEA_TMDB_READ_TOKEN:"", PEA_PROVIDER_CONFIG_DIR:providerConfig(root),
+  const isolated = {...process.env, PEA_TMDB_READ_TOKEN:"",
+    PEA_PROVIDER_CONFIG_DIR:installed === target ? path.join(root, "config") : providerConfig(root),
     GRDAG_PORT:"0", GRDAG_NO_BROWSER:"1", GRDAG_SKIP_PROXY_DETECT:"1"};
   const built = cp.spawnSync(python, ["-B", ...entry, "build", "--out", dist], {
     cwd:incoming, windowsHide:true, encoding:"utf8", env:{...isolated, GRDAG_BASE_DIR:incoming}
@@ -410,7 +520,11 @@ async function runScenario(browser, root, scenario, expected, installed, target,
       assert.deepEqual(contents(live, program), original);
       assert.deepEqual(contents(live, preserved), before);
       assert.equal((await request("/api/update/health")).version, oldVersion);
-      console.log(scenario, "OK · service and archive preserved");
+      if (["success", "move-failure", "health-failure"].includes(scenario)) {
+        await restartReady({page, live, root, incoming, isolated, first, child, control, readService,
+          scenario, program, original, preserved, manifest, request, origin});
+      }
+      console.log(scenario, "OK · archive preserved");
       return;
     }
     // 历史程序的安装器可能重启到当前页面，隔离新版的启动检查。
@@ -496,7 +610,7 @@ async function runScenario(browser, root, scenario, expected, installed, target,
 
 function scenariosFor(installed, target) {
   if (installed === target) {
-    return ["success", "mirror", "tamper", "bad-manifest", "offline", "same", "state-retry"].map(name => [name]);
+    return ["success", "move-failure", "health-failure", "mirror", "tamper", "bad-manifest", "offline", "same", "state-retry"].map(name => [name]);
   }
   const scenarios = [["success", "installed"], ["tamper", "failed"], ["rollback", "rolled-back"]];
   if (versionOf(installed) === "1.20.1") scenarios.push(["module-rejected", "failed"], ["missing-module", "rolled-back"]);

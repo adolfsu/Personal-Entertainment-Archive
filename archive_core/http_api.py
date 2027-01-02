@@ -308,6 +308,7 @@ class ArchiveRequestHandler(BaseHTTPRequestHandler):
                 return self.handle_source_health()
             if p == "/api/update/health":
                 return self.send_json({"version": self.app_version, "instance": getattr(self.server, "instance", ""),
+                                       "archiveReady": getattr(self.server, "archive_ready", True),
                                        "upscale": hasattr(self.server, "upscale")})
             if p == "/api/upscale/catalog":
                 return self.handle_upscale_catalog()

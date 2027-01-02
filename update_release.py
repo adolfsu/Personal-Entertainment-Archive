@@ -317,6 +317,15 @@ def launch_options():
     return {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {"start_new_session": True}
 
 
+def failure_details(current, job, version, stage, message, *, restored=False):
+    advice = "请重新检查更新并下载。若仍然失败，请将报告交给维护者。"
+    report = dict(time=time.strftime("%Y-%m-%d %H:%M:%S"), version=current,
+                  batch=job, receipt="已回退" if restored else "未应用", category="程序更新", title="娱乐档案",
+                  record="v" + version, operation=stage, reason=message,
+                  owner="本地 PEA", suggestion=advice)
+    return {"targetVersion": version, "report": report}
+
+
 class Coordinator:
     def __init__(self, server, base, version, schema):
         self.server = server
@@ -329,13 +338,6 @@ class Coordinator:
         self.stopping = False
         self.worker = None
         self.unsaved_failure = None
-
-    def _failure_details(self, job, version, stage, message):
-        report = dict(time=time.strftime("%Y-%m-%d %H:%M:%S"), version=self.version,
-                      batch=job, receipt="未应用", category="程序更新", title="娱乐档案",
-                      record="v" + version, operation=stage, reason=message,
-                      owner="本地 PEA", suggestion="重新检查更新后再下载。若仍校验失败，请将报告交给维护者。")
-        return {"targetVersion": version, "report": report}
 
     def _download_state(self, root):
         state = update_state(root)
@@ -369,7 +371,7 @@ class Coordinator:
                 version_key(version)
             except UpdateError:
                 version = "未知"
-            details = self._failure_details(job, version, "复核更新包", message)
+            details = failure_details(self.version, job, version, "复核更新包", message)
             self._publish(root, job, "failed", message, **details)
             return state_record(job, "failed", message, **details)
         return state
@@ -400,6 +402,37 @@ class Coordinator:
         else:
             self.unsaved_failure = None
 
+    def prepare_restart(self):
+        """仅在启动锁内接收已就绪的包。安装器启动的子服务不重复接收。"""
+        if os.environ.get("PEA_UPDATE_INSTANCE"):
+            return None
+        root = state_dir(self.base)
+        state = self._download_state(root)
+        if state.get("phase") != "ready":
+            return None
+        job = state["job"]
+        work = root / job
+        version = state["targetVersion"]
+        try:
+            release = validate_release(read_json(work / METADATA))
+            if release["sha256"] != state["sha256"] or release["version"] != version:
+                raise UpdateError("更新清单已变化")
+            # 解包及编译全部通过后，才允许进入程序文件替换阶段。
+            with tempfile.TemporaryDirectory(dir=work) as staging:
+                incoming = Path(staging) / "program"
+                unpack_package(work / PACKAGE, incoming, release)
+                incoming.rename(work / "new")
+            write_json(work / "job.json", {"old": self.version, "new": version,
+                                           "port": self.server.server_address[1]})
+            (work / "stopped").touch(exist_ok=False)
+            self._publish(root, job, "restarting", "正在安装并验证新版本…", targetVersion=version)
+        except (UpdateError, OSError, SyntaxError, ValueError, zipfile.BadZipFile):
+            message = "更新包解压或程序检查失败，已保留原版本"
+            details = failure_details(self.version, job, version, "准备安装", message)
+            self._publish(root, job, "failed", message, **details)
+            return None
+        return work
+
     def begin_stop(self):
         with self.lock:
             if self.ready or self.stopping or (self.worker and self.worker.is_alive()):
@@ -419,6 +452,9 @@ class Coordinator:
                 if self.startup_checked:
                     return {"current": self.version, "status": "skipped"}
                 self.startup_checked = True
+            # 回退后的首屏优先展示本次错误，避免马上再次推荐刚失败的版本。
+            if state.get("phase") == "rolled-back" and state.get("job") == os.environ.get("PEA_UPDATE_INSTANCE"):
+                return {"current": self.version, "status": "rolled-back", **state}
         release = fetch_release()
         result = {"current": self.version, "status": "unreleased"}
         if release:
@@ -476,7 +512,7 @@ class Coordinator:
                         raise
         except Exception as exc:
             message = str(exc) if isinstance(exc, UpdateError) else "更新包下载或校验失败，请重新检查"
-            details = self._failure_details(job, expected["version"], stage, message)
+            details = failure_details(self.version, job, expected["version"], stage, message)
             with self.lock:
                 self._publish(root, job, "failed", message, **details)
 
@@ -491,8 +527,9 @@ def wait_for_server(child, port, version, identity):
                 health = json.load(response)
                 if (isinstance(health, dict) and health.get("version") == version
                         and health.get("instance") == identity):
-                    return True
-        except (OSError, ValueError):
+                    # 旧版本健康接口没有 archiveReady，仍可由旧安装器回退启动。
+                    return health.get("archiveReady", True) is True
+        except (OSError, ValueError, HTTPException):
             pass
         time.sleep(0.25)
     return False
@@ -505,7 +542,7 @@ def start_program(base, work, version, port, job):
         child = subprocess.Popen([sys.executable, "-B", str(base / "server.py")], cwd=base, env=env,
                                  stdin=subprocess.DEVNULL, stdout=log, stderr=log, **launch_options())
     if wait_for_server(child, port, version, job):
-        return
+        return child
     if child.poll() is None:
         child.terminate()
         try:
@@ -526,39 +563,47 @@ def apply_update(work):
             set_state(root, job, "failed", "旧服务尚未停止，未替换程序文件")
             return
         time.sleep(0.2)
-    set_state(root, job, "restarting", "正在安装并验证新版本…")
     backup = work / "previous"
     incoming = work / "new"
     saved, installed = [], []
+    stage = "备份程序文件"
     try:
+        set_state(root, job, "restarting", "正在安装并验证新版本…", targetVersion=args["new"])
         backup.mkdir()
-        for name in MANAGED:
-            src, dst = incoming / name, base / name
-            if not src.exists():
-                continue
+        # 只备份更新包提供的受管条目，先备齐再安装，禁止遍历项目根目录。
+        names = [name for name in MANAGED if (incoming / name).exists()]
+        for name in names:
+            dst = base / name
             if dst.exists() or dst.is_symlink():
                 if linked(dst):
                     raise UpdateError("程序路径是链接，不能自动替换")
                 os.replace(dst, backup / name)
                 saved.append(name)
-            os.replace(src, dst)
+        stage = "替换程序文件"
+        for name in names:
+            os.replace(incoming / name, base / name)
             installed.append(name)
-        start_program(base, work, args["new"], args["port"], job)
-    except Exception as exc:
-        print(f"Install failed: {exc}", flush=True)
+        stage = "新版启动自检"
+        child = start_program(base, work, args["new"], args["port"], job)
+    except Exception:
         try:
             for name in reversed(installed):
                 os.replace(base / name, incoming / name)
             for name in reversed(saved):
                 os.replace(backup / name, base / name)
-            start_program(base, work, args["old"], args["port"], job)
-        except Exception as recovery:
-            print(f"Rollback failed: {recovery}", flush=True)
-            set_state(root, job, "failed", "自动回退未完成，请查看更新日志和上一版程序备份")
-            return
-        set_state(root, job, "rolled-back", "新版本未能启动，已恢复上一版")
-        return
+            child = start_program(base, work, args["old"], args["port"], job)
+        except Exception:
+            message = f"{stage}失败，自动回退未完成，请检查更新日志和上一版程序备份"
+            details = failure_details(args["old"], job, args["new"], "恢复旧版", message)
+            details["report"]["suggestion"] = "请关闭程序，联系维护者核对上一版备份后恢复。"
+            set_state(root, job, "failed", message, **details)
+            return None
+        message = f"{stage}失败，已恢复上一版 v{args['old']}"
+        details = failure_details(args["old"], job, args["new"], stage, message, restored=True)
+        set_state(root, job, "rolled-back", message, **details)
+        return child
     set_state(root, job, "installed", f"已更新到 v{args['new']}")
+    return child
 
 
 def _root_version(base):

@@ -13,7 +13,8 @@ import update_release as updater
 class TestUpdateRelease(unittest.TestCase):
     def test_health_checks_version_and_instance_with_optional_capabilities(self):
         health = {"version": "1.10.0", "instance": "job", "upscale": True}
-        for reply, expected in ((health, True), ({**health, "instance": "other"}, False),
+        for reply, expected in ((health, True), ({**health, "archiveReady": False}, False),
+                                ({**health, "instance": "other"}, False),
                                 ({**health, "version": "1.9.0"}, False), ({}, False), ([], False)):
             with self.subTest(reply=reply), patch.object(updater, "build_opener") as opener, \
                     patch.object(updater.time, "sleep"):

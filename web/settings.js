@@ -147,6 +147,11 @@
     }
     if (result.status === "downloading") return followUpdate(result.job);
     if (result.status === "ready") return renderUpdate(result);
+    if (result.status === "rolled-back") {
+      renderUpdate(result);
+      toast(result.message + " · 请在关于与更新查看错误报告", true);
+      return;
+    }
     const release = result.release;
     if (result.status !== "available") {
       const message = result.status === "incompatible" ? "v" + release.version + " 需要手动升级，请查看发布说明。" :

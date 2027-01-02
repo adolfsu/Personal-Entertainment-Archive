@@ -4860,9 +4860,20 @@ def main():
             print(f"无法启动本地服务：{e}")
             return 1
         try:
-            ready = serve_project(httpd, control)
+            httpd.updater = update_release.Coordinator(httpd, BASE_DIR, VERSION, LIB_VERSION)
+            pending = httpd.updater.prepare_restart()
+            if not pending:
+                ready = serve_project(httpd, control)
         finally:
             httpd.server_close()
+    if pending:
+        # 端口和项目启动锁已释放，由新进程重新载入程序和模块。
+        child = update_release.apply_update(pending)
+        if child is None:
+            return 1
+        if not os.environ.get("GRDAG_NO_BROWSER"):
+            webbrowser.open(f"http://127.0.0.1:{httpd.server_address[1]}")
+        return child.wait()
     if ready:
         ready.touch()
         return 75
@@ -4879,8 +4890,9 @@ def serve_project(httpd, control):
         work_count = None
         corrupt_error = f"{e.reason}：{e.detail}" if e.detail else e.reason
         log_event("startup", "load", "corrupt", corrupt_error, logging.ERROR)
-    httpd.updater = update_release.Coordinator(httpd, BASE_DIR, VERSION, LIB_VERSION)
-    if work_count is not None:
+    httpd.archive_ready = work_count is not None and read_version() == VERSION
+    # 安装自检期间不发起同步。自检通过后，首屏仍会走正常的启动同步请求。
+    if work_count is not None and not os.environ.get("PEA_UPDATE_INSTANCE"):
         _exchange.start(log_event)
     httpd.upscale = UpscaleJobs()
     desktop_instance = os.environ.get("PEA_DESKTOP_INSTANCE", "")

@@ -22,7 +22,11 @@ function Read-Record {
 try {
   $null = New-Item -ItemType Directory -Path $project -Force
   foreach ($name in @('server.py','update_release.py','VERSION','web','archive_core')) { Copy-Item -LiteralPath (Join-Path $source $name) -Destination $project -Recurse -Force }
-  Copy-Item -LiteralPath (Join-Path $source '娱乐档案.exe') -Destination $project
+  Copy-Item -LiteralPath (Join-Path $source 'desktop/target/release/pea-desktop.exe') -Destination (Join-Path $project '娱乐档案.exe')
+  # 桌面启动会自动检查更新，测试副本只读取离线结果。
+  Add-Content -LiteralPath (Join-Path $project 'update_release.py') -Encoding utf8 -Value "`nfetch_release = lambda: None"
+  $env:PEA_TMDB_READ_TOKEN = ''
+  $env:GRDAG_SKIP_PROXY_DETECT = '1'
   $env:GRDAG_NO_BROWSER = '1'
   $env:PEA_PROVIDER_CONFIG_DIR = Join-Path $temp 'provider-config'
   $app = Start-Process -FilePath (Join-Path $project '娱乐档案.exe') -WorkingDirectory $project -PassThru
@@ -40,6 +44,9 @@ try {
   $null = Wait-Until { $app.Refresh(); if ($app.HasExited) { $true } } 'desktop exit' 12
   $null = Wait-Until { try { $client = [Net.Sockets.TcpClient]::new(); $client.Connect('127.0.0.1',8777); $client.Close(); $false } catch { $true } } 'service shutdown' 12
   if (!$app.HasExited) { throw 'Desktop process survived close request' }
+  if (Get-Process -Id $serverPid -ErrorAction SilentlyContinue) { throw 'Backend survived normal close' }
+  if (Read-Record) { throw 'Service record survived normal close' }
+  $serverPid = $null
   'PASS desktop window launch, owned backend health, page response, single-instance launch, and close cleanup'
 } finally {
   if ($app) { $app.Refresh(); if (!$app.HasExited) { $app.Kill(); $null = $app.WaitForExit(5000) } }
