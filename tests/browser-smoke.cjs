@@ -1294,6 +1294,7 @@ async function checkUpscale(page, url) {
 async function checkExchange(page, url) {
   const origin = new URL(url).origin;
   const read = async () => (await page.request.get(origin + '/api/bootstrap')).json();
+  await page.route('**/api/update/check?startup=1', route => route.fulfill({json:{ok:true, status:'current'}}));
   await page.goto(origin);
   await page.click('#menuBtn');
   await settingsTab(page, 'backup');
@@ -1311,7 +1312,7 @@ async function checkExchange(page, url) {
   page.on('request', request => { if (request.url().endsWith('/api/exchange/check')) checks++; });
   // 同时发现新版与新操作包，更新提示排在同步预览之后。
   await page.route('**/api/update/check?startup=1', route => route.fulfill({json:{
-    ok:true, status:'available', release:{version:'1.27.0', notes:'更新预览测试'}
+    ok:true, status:'available', release:{version:'9.9.9', notes:'更新预览测试'}
   }}), {times:1});
   await page.reload();
   await page.waitForSelector('#exchangeModal.show .exchange-card');
@@ -1358,12 +1359,17 @@ async function checkExchange(page, url) {
   }
   assert.ok((await lateCancel).ok());
   assert.equal(checks, 2);
+  const applied = page.waitForResponse(r => r.url().endsWith('/api/assistant/apply'));
   await page.click('#exchangeApply');
   await page.waitForSelector('#museResult:visible');
   assert.match(await page.textContent('#museStatus'), /入库 3 项/);
   assert.equal(await page.isVisible('#syncEntryBadge'), false);
   const work = (await read()).works[0];
-  assert.deepEqual([work.title, work.experiences[0].content, work.rating], ['交换样书','开卷',8.5]);
+  const result = await (await applied).json();
+  assert.ok(work.id && work.id !== 'cw_book');
+  assert.deepEqual(result.items.map(item => item.targetWorkId), [work.id, work.id, work.id]);
+  assert.deepEqual([work.title, work.experiences[0].date, work.experiences[0].content, work.rating],
+    ['交换样书','2026-01-03','开卷',8.5]);
   await page.click('#davSync');
   await page.locator('#davStatus').getByText(/已处理/).waitFor();
   assert.equal(await page.isVisible('#confirmModal'), false);
@@ -1448,6 +1454,33 @@ async function checkExchange(page, url) {
   await page.locator('.exchange-issue').filter({hasText:'山海之间'}).waitFor();
   assert.equal(await page.isVisible('#museStatus'), false);
   console.log('PASS：四类报告、复制与处理、刷新保留、隔离坚果云、启动检查与空包静默、暂缓重开、整包入库、封面包、文件去重、版本与评分冲突');
+  await page.click('#exchangeClose2');
+  const seasons = [];
+  for (const title of ['山风 第一季', '山风 第二季']) {
+    const response = await page.request.post(origin + '/api/works', {
+      headers:{Origin:origin}, data:{category:'movie', title},
+    });
+    assert.ok(response.ok());
+    seasons.push((await response.json()).work.id);
+  }
+  const seasonCheck = page.waitForResponse(r => r.url().endsWith('/api/exchange/check'));
+  await page.reload();
+  assert.ok((await seasonCheck).ok());
+  await page.locator('#davSync:enabled').waitFor({state:'attached'});
+  await page.click('#syncEntryBtn');
+  const seasonBundle = {protocolVersion:2, type:'operation_bundle', baseRevision:(await read()).revision,
+    operations:[{op:'append_experience', targetWorkId:seasons[1], date:'2027-01-01', status:'active', content:'开播了。'}]};
+  await page.setInputFiles('#museFile', {...file, buffer:Buffer.from(JSON.stringify(seasonBundle))});
+  const card = page.locator('.exchange-card.needs-review');
+  await card.getByText('山风 第二季', {exact:true}).waitFor();
+  assert.match(await card.innerText(), /同名作品，请核对年份或季数/);
+  assert.ok(await page.isDisabled('#exchangeApply'));
+  await card.getByRole('checkbox', {name:'已核对目标与可入库项'}).check();
+  await page.click('#exchangeApply');
+  await page.waitForSelector('#museResult:visible');
+  const saved = (await read()).works;
+  assert.deepEqual(seasons.map(id => saved.find(w => w.id === id).experiences.map(e => e.content)), [[], ['开播了。']]);
+  console.log('PASS：同名分季需核对目标，确认后经历只写入第二季');
 }
 
 async function checkBackup(page, url) {

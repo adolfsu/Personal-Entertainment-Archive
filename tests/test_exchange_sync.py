@@ -216,6 +216,63 @@ class TestExchange(core.ServerCase):
         self.assertEqual(len(self.outbox), 4)
         self.assertEqual(len(server.load_library()['works']), 2)
 
+    def test_cover_series_and_skipped_operations_survive_round_trip(self):
+        lib = server.default_library()
+        lib['works'] = [dict(core.sample_work(wid, title), seriesLinks=[{'id': 's'}])
+                        for wid, title in [('a', '冬日 第一季'), ('b', '冬日 第二季')]]
+        lib['series'] = [dict(id='s', name='冬日', memberOrder=['a', 'b'])]
+        old_cover = Path(server.DATA_DIR) / 'covers' / 'old.png'
+        old_cover.parent.mkdir(exist_ok=True)
+        old_cover.write_bytes(png())
+        lib['works'][1]['cover'] = 'covers/old.png'
+        server.write_library(lib)
+        entry = dict(op='append_experience', targetWorkId='b', date='2027-01-01',
+                     status='active', content='下雪了，等下一集。')
+        rating = dict(op='set_rating', targetWorkId='b', score=9)
+        bundle = dict(self.bundle, baseRevision=server.library_revision(), operations=[
+            entry, entry, rating, dict(rating, score=7),
+            dict(op='replace_cover', targetWorkId='b', coverUrl='https://images.example.org/new.png'),
+            dict(op='update_series', seriesId='s', name='冬日来信', description='分季记录', memberOrder=['b', 'a'])])
+        replacement = png((200, 140, 80))
+        with patch.object(server, '_download_image', return_value=replacement) as download:
+            preview = self.post('assistant/preview', dict(bundle=bundle))
+            download.assert_not_called()
+            receipt = self.post('assistant/apply', preview)
+            download.assert_called_once()
+        self.assertEqual([row['state'] for row in receipt['items']],
+                         ['updated', 'duplicate', 'updated', 'conflict', 'updated', 'updated'])
+        self.assertEqual(receipt['coverSummary']['replaced'], 1)
+        saved = server.load_library()
+        first, second = saved['works']
+        self.assertEqual((first['rating'], first['experiences']), (8, []))
+        self.assertEqual(second['rating'], 9)
+        experience, = second['experiences']
+        self.assertEqual((experience['date'], experience['content']), (entry['date'], entry['content']))
+        self.assertEqual((Path(server.DATA_DIR) / second['cover']).read_bytes(), replacement)
+        series, = saved['series']
+        self.assertEqual((series['name'], series['summary'], series['memberOrder']),
+                         ('冬日来信', '分季记录', ['b', 'a']))
+
+    def test_undo_sync_publishes_current_mirror_without_reapplying_bundle(self):
+        self.post('exchange/config', self.settings)
+        preview = self.post('exchange/preview', dict(name=self.name))
+        self.post('works', dict(title='预览后新增', category='book'))
+        self.post('assistant/apply', preview, 409)
+        conflict = self.post('exchange/preview', dict(name=self.name), 409)
+        fresh = self.post('exchange/preview', dict(name=self.name, repreviewRevision=conflict['currentRevision']))
+        result = self.post('assistant/apply', fresh)
+        self.assertEqual(result.pop('exchange')['receiptsSent'], 1)
+        self.assertEqual(len(server.load_library()['works']), 2)
+        self.post('undo')
+        check = self.post('exchange/check')
+        self.assertEqual((check['pending'], check['receiptsSent'], check['mirrorUploaded']), ([], 0, True))
+        mirror = json.loads(next(reversed(self.outbox.values())))
+        self.assertEqual(mirror['revision'], server.library_revision())
+        self.assertEqual([w['title'] for w in mirror['works']], ['预览后新增'])
+        replay = self.post('assistant/preview', dict(fileText=self.raw.decode()))
+        self.assertEqual(replay['receipt'], result)
+        self.assertFalse(self.post('exchange/check')['mirrorUploaded'])
+
     def test_failed_upload_retries_original_receipt_after_restart(self):
         self.post('exchange/config', self.settings)
         p = self.post('exchange/preview', dict(name=self.name))
@@ -227,16 +284,22 @@ class TestExchange(core.ServerCase):
         issue, = self.reports()
         self.assertEqual(issue['category'], '网络或坚果云问题')
         self.assertIn(self.digest[:12], issue['receipt'])
+        self.post('works', dict(title='离线追加', category='book'))
         self.error = None
         restarted = exchange_sync.Exchange(core.TMP, server.LIB_PATH, server._lock, server.exchange_snapshot, server.VERSION)
         restarted.config = server._exchange.config
         with patch.object(server, '_exchange', restarted):
-            check = self.post('exchange/check')
+            restarted.start(server.log_event)
+            check = self.post('exchange/check', dict(startup=True))
             self.assertEqual((check['pending'], check['receiptsSent']), ([], 1))
-            self.assertEqual(json.loads(next(iter(self.outbox.values()))), result)
+            receipt, mirror = map(json.loads, self.outbox.values())
+            self.assertEqual(receipt, result)
+            self.assertEqual(mirror['revision'], server.library_revision())
+            self.assertNotEqual(mirror['revision'], receipt['revision'])
+            self.assertEqual({w['title'] for w in mirror['works']}, {'本地测试', '离线追加'})
             self.assertEqual(self.post('exchange/check')['receiptsSent'], 0)
             self.assertEqual(self.reports(), [])
-        self.assertEqual(len(server.load_library()['works']), 1)
+        self.assertEqual(len(server.load_library()['works']), 2)
 
     def test_invalid_download_and_connection_errors_leave_manual_entry_available(self):
         request = Request(core.BASE_URL + '/api/exchange/config', data=json.dumps(self.settings).encode(),
