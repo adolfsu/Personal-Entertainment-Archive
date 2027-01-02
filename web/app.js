@@ -288,7 +288,8 @@ async function boot() {
   if (S.dataState === "corrupt") { backupManager.showCorrupt(data); return; }
   bindGlobal();
   if (data.exchangeIssue) toast(data.exchangeIssue, true);
-  backupManager.exchange.startup();
+  const exchangeStartup = backupManager.exchange.startup();
+  ArchiveV2.settings.checkForUpdate({startup:true, exchangeStartup});
 }
 
 function refreshAudioCatalog() {

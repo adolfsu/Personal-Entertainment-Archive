@@ -153,9 +153,12 @@ function prepareRelease(incoming, scenario, simulate) {
     const current = fs.readFileSync(version, "utf8").trim();
     const [major, minor, patch] = current.split(".").map(Number);
     const next = [major, minor, patch + 1].join(".");
+    if (scenario === "same") return;
     fs.writeFileSync(version, next);
+    fs.writeFileSync(path.join(incoming, "CHANGELOG.md"), "## [" + next + "]\n本次修复预览 <测试>\n");
     const index = path.join(incoming, "web/index.html");
     fs.writeFileSync(index, fs.readFileSync(index, "utf8").replaceAll("?v=" + current, "?v=" + next));
+    return;
   }
   if (["success", "tamper", "state-retry", "missing-schema"].includes(scenario)) return;
   const server = path.join(incoming, "server.py");
@@ -178,12 +181,31 @@ function prepareRelease(incoming, scenario, simulate) {
   fs.writeFileSync(server, code.replace(entry, entry + "\n    " + check));
 }
 
-// 用本地附件替换网络读取。仅重试场景还会持续拒绝替换失败状态，其余写入照常执行。
+// 只替换联网传输，保留新版的清单解析、双源下载、校验和状态持久化。
 const fixtureServer = [
-  "import shutil, json, os, server, update_release as u",
+  "import shutil, json, os, time, server, update_release as u",
   "from pathlib import Path",
-  'u.fetch_release = lambda: json.loads(Path(os.environ["PEA_SMOKE_META"]).read_bytes())',
-  'u.download_package = lambda release, path: shutil.copyfile(os.environ["PEA_SMOKE_ZIP"], path)',
+  'meta = Path(os.environ["PEA_SMOKE_META"])',
+  'package = Path(os.environ["PEA_SMOKE_ZIP"])',
+  'scenario = os.environ["PEA_SMOKE_SCENARIO"]',
+  'def local_release(url, hosts):',
+  '    assert u.is_safe_download(url, hosts)',
+  '    mirror = hosts == u.CNB_HOSTS',
+  '    source = "CNB" if mirror else "GitHub"',
+  '    file = meta if url.endswith(u.METADATA) else package',
+  '    with (meta.parent / "requests.log").open("a", encoding="utf-8") as log:',
+  '        print(source, file.suffix, file=log)',
+  '    if scenario == "offline":',
+  '        time.sleep(0.6)',
+  '        raise TimeoutError()',
+  '    if file == package and not mirror and scenario == "mirror":',
+  '        raise u.HTTPError(url, 503, "unavailable", None, None)',
+  '    return file.open("rb")',
+  'if os.environ["PEA_SMOKE_CURRENT"] == "1":',
+  '    u.open_release = local_release',
+  'else:',
+  '    u.fetch_release = lambda: json.loads(meta.read_bytes())',
+  '    u.download_package = lambda release, path: shutil.copyfile(package, path)',
   'if os.environ["PEA_SMOKE_SCENARIO"] == "state-retry":',
   '    state = Path(os.environ["GRDAG_BASE_DIR"]) / ".pea-updates" / "state.json"',
   '    replace = os.replace',
@@ -221,6 +243,100 @@ function providerConfig(root) {
   return path.join(root, "config");
 }
 
+async function checkDownload(page, origin, request, scenario, dist, live, manifest) {
+  const calls = () => fs.readFileSync(path.join(dist, "requests.log"), "utf8").trim().split(/\r?\n/);
+  const downloads = () => calls().filter(line => line.endsWith(".zip"));
+  const status = () => request("/api/update/status");
+  const about = async () => {
+    if (scenario === "success") await page.locator("#sidebarToggle").click();
+    await page.locator("#menuBtn").click();
+    await page.locator('#settingsModal [data-settings-tab="about"]').click();
+  };
+  const dialog = page.locator("#confirmModal.show");
+  const startup = page.waitForResponse(origin + "/api/update/check?startup=1");
+  await page.goto(origin);
+  await page.waitForFunction(() => document.getElementById("sidebarArchiveSummary").textContent.trim());
+  if (scenario === "offline") {
+    await page.locator("#searchInput").fill("跨版本作品");
+    await page.locator('#searchDropdown [data-drop-id="w"]').waitFor();
+    await page.keyboard.press("Escape");
+  }
+  const result = await (await startup).json();
+  if (["offline", "same", "bad-manifest"].includes(scenario)) {
+    assert.equal(result.status, scenario === "same" ? "current" : "skipped");
+    assert.equal(await dialog.count(), 0);
+    assert.ok(!await page.locator("#toast.err.show").count());
+    const count = calls().length;
+    const again = page.waitForResponse(origin + "/api/update/check?startup=1");
+    await page.reload();
+    await again;
+    assert.equal(calls().length, count, "同一服务刷新页面不应再次访问发布源");
+    await about();
+    await page.locator("#updateCheck").click();
+    const message = {same:/没有比当前版本更新/, offline:/暂时无法检查更新/, "bad-manifest":/官方仓库或版本/};
+    await page.locator("#updateStatus").getByText(message[scenario]).waitFor();
+    assert.equal(await dialog.count(), 0);
+    assert.deepEqual(downloads(), []);
+    assert.equal((await status()).job, undefined);
+    return;
+  }
+  await dialog.waitFor();
+  assert.match(await page.locator("#confirmTitle").innerText(), /发现新版本/);
+  assert.ok((await page.locator("#confirmTitle").innerText()).includes(manifest.version));
+  assert.ok((await page.locator("#confirmMessage").innerText()).includes("本次修复预览 <测试>"));
+  assert.deepEqual(calls(), ["GitHub .json"]);
+  const root = path.join(live, ".pea-updates");
+  const zip = path.join(dist, "pea-update.zip");
+  const size = fs.statSync(zip).size;
+  if (scenario === "state-retry") fs.appendFileSync(zip, Buffer.from([1]));
+  if (scenario === "success") {
+    await dialog.getByText("现在更新").click();
+    await page.locator("#toast").getByText("已就绪，重启后更新").waitFor();
+    await about();
+  } else {
+    await dialog.getByText("稍后").click();
+    assert.equal((await status()).job, undefined);
+    await about();
+    await page.locator("#updateCheck").click();
+    await dialog.waitFor();
+    assert.deepEqual(downloads(), []);
+    await dialog.getByText("现在更新").click();
+  }
+  if (scenario === "tamper" || scenario === "state-retry") {
+    await page.locator("#updateStatus").getByText(/SHA-256/).waitFor();
+    const failed = await status();
+    assert.equal(failed.phase, "failed");
+    assert.deepEqual(fs.readdirSync(root), ["state.json"]);
+    assert.deepEqual(downloads(), ["GitHub .zip"]);
+    await page.evaluate(() => Object.defineProperty(navigator, "clipboard", {value:{writeText(text){ window.report = text; }}}));
+    await page.locator("#updateCopy").click();
+    const report = await page.evaluate(() => window.report);
+    for (const text of [failed.job, "SHA-256", "处理方", "下一步", "批次", "回执"]) assert.ok(report.includes(text));
+    assert.ok(!report.includes(live));
+    if (scenario === "tamper") return;
+    assert.equal(JSON.parse(fs.readFileSync(path.join(root, "state.json"), "utf8")).phase, "downloading");
+    fs.truncateSync(zip, size);
+    await page.locator("#updateCheck").click();
+    await dialog.getByText("现在更新").click();
+  }
+  await page.locator("#updateStatus").getByText("已就绪，重启后更新").waitFor();
+  const ready = await status();
+  assert.equal(ready.phase, "ready");
+  assert.equal(ready.sha256, manifest.sha256);
+  const job = path.join(root, ready.job);
+  assert.deepEqual(fs.readdirSync(job).sort(), ["pea-update.json", "pea-update.zip"]);
+  assert.deepEqual(fs.readFileSync(path.join(job, "pea-update.zip")), fs.readFileSync(zip));
+  if (scenario === "mirror") {
+    assert.deepEqual(downloads(), ["GitHub .zip", "CNB .zip"]);
+    const count = calls().length;
+    await page.reload();
+    await about();
+    await page.locator("#updateStatus").getByText("已就绪，重启后更新").waitFor();
+    assert.equal(calls().length, count);
+    assert.equal(await dialog.count(), 0);
+  }
+}
+
 async function runScenario(browser, root, scenario, expected, installed, target, previous) {
   const oldVersion = versionOf(installed);
   const live = previous?.live || path.join(root, "live");
@@ -241,7 +357,11 @@ async function runScenario(browser, root, scenario, expected, installed, target,
   assert.ok(updateNames.includes("pea-update.json"));
   assert.ok(updateNames.every(name => !/^(data|backups|runtime|config|settings)(\/|\.|$)/i.test(name)), updateNames.join("\n"));
   assert.ok(!updateNames.includes("pea-full.json"));
-  if (scenario === "tamper") fs.appendFileSync(zip, Buffer.from([1]));
+  if (scenario === "tamper") {
+    const bytes = fs.readFileSync(zip);
+    bytes[0] ^= 1;
+    fs.writeFileSync(zip, bytes);
+  }
   const manifest = JSON.parse(fs.readFileSync(meta, "utf8"));
   const newVersion = versionOf(incoming);
   assert.equal(manifest.version, newVersion);
@@ -250,6 +370,9 @@ async function runScenario(browser, root, scenario, expected, installed, target,
     assert.equal(manifest.packageType, "update");
     assert.equal(manifest.downloadUrl, "https://github.com/adolfsu/Personal-Entertainment-Archive" + suffix);
     assert.equal(manifest.mirrorDownloadUrl, "https://cnb.cool/adolfsu/Personal-Entertainment-Archive/-" + suffix);
+  }
+  if (scenario === "bad-manifest") {
+    fs.writeFileSync(meta, JSON.stringify({...manifest, downloadUrl:"https://example.org/foreign.zip"}));
   }
   const program = [...names, "archive_core"];
   const hadModules = fs.existsSync(path.join(live, "archive_core"));
@@ -265,7 +388,8 @@ async function runScenario(browser, root, scenario, expected, installed, target,
   const child = cp.spawn(python, ["-B", "-c", fixtureServer], {
     cwd:live, windowsHide:true,
     env:{...isolated, GRDAG_BASE_DIR:live,
-      PEA_SMOKE_ZIP:zip, PEA_SMOKE_META:meta, PEA_SMOKE_SCENARIO:scenario}
+      PEA_SMOKE_ZIP:zip, PEA_SMOKE_META:meta, PEA_SMOKE_SCENARIO:scenario,
+      PEA_SMOKE_CURRENT:installed === target ? "1" : "0"}
   });
   let output = "";
   child.stdout.on("data", x => output += x);
@@ -280,6 +404,17 @@ async function runScenario(browser, root, scenario, expected, installed, target,
     const preserved = ["data", "backups", "runtime"];
     const before = contents(live, preserved);
     if (previous) assert.deepEqual(before, previous.before);
+    if (installed === target) {
+      await checkDownload(page, origin, request, scenario, dist, live, manifest);
+      assert.deepEqual(readService(), first);
+      assert.deepEqual(contents(live, program), original);
+      assert.deepEqual(contents(live, preserved), before);
+      assert.equal((await request("/api/update/health")).version, oldVersion);
+      console.log(scenario, "OK · service and archive preserved");
+      return;
+    }
+    // 历史程序的安装器可能重启到当前页面，隔离新版的启动检查。
+    await page.route("**/api/update/check?startup=1", route => route.fulfill({json:{ok:true, status:"skipped"}}));
     await page.goto(origin);
     await page.waitForFunction(() => document.getElementById("sidebarArchiveSummary").textContent.trim());
     if (mobile) await page.locator("#sidebarToggle").click();
@@ -294,40 +429,10 @@ async function runScenario(browser, root, scenario, expected, installed, target,
     // 取消不应创建任务。连续升级保留第一段的已安装状态，普通场景没有旧任务。
     assert.equal((await request("/api/update/status")).job, previous?.job);
     await page.evaluate(() => { window.confirm = () => true; });
-    let retryJob;
-    if (scenario === "state-retry") {
-      const install = page.locator("#updateInstall"), check = page.locator("#updateCheck");
-      const start = async () => {
-        const [response] = await Promise.all([page.waitForResponse(origin + "/api/update/install"), install.click()]);
-        assert.equal(response.status(), 202);
-        const {ok, job} = await response.json();
-        assert.ok(ok && job);
-        return job;
-      };
-      const size = fs.statSync(zip).size;
-      fs.appendFileSync(zip, Buffer.from([1]));
-      const failedJob = await start();
-      await page.locator("#updateStatus").getByText(/大小或 SHA-256 不匹配/).waitFor();
-      assert.ok(output.includes("denied failed state " + failedJob), "未触发失败状态写入故障");
-      const failure = await request("/api/update/status");
-      assert.equal(failure.job, failedJob);
-      assert.equal(failure.phase, "failed");
-      assert.match(failure.message, /大小或 SHA-256 不匹配/);
-      assert.ok(await check.isEnabled() && await install.isDisabled());
-      assert.deepEqual(readService(), first);
-      assert.deepEqual(contents(live, preserved), before);
-      assert.deepEqual(contents(live, program), original);
-      // 修复模拟发布附件，用户重新检查后再安装。第二次轮询只接受新任务的结果。
-      fs.truncateSync(zip, size);
-      await check.click();
-      await page.locator("#updateStatus").getByText("可更新到 v" + newVersion + "。").waitFor();
-      retryJob = await start();
-      assert.notEqual(retryJob, failedJob);
-    } else await page.locator("#updateInstall").click();
+    await page.locator("#updateInstall").click();
     const state = await until(async () => {
       const result = await request("/api/update/status");
       if (previous && result.job === previous.job) return false;
-      if (retryJob && result.job !== retryJob) return false;
       return ["installed", "failed", "rolled-back"].includes(result.phase) && result;
     });
     assert.equal(state.phase, expected, state.message);
@@ -390,10 +495,12 @@ async function runScenario(browser, root, scenario, expected, installed, target,
 }
 
 function scenariosFor(installed, target) {
+  if (installed === target) {
+    return ["success", "mirror", "tamper", "bad-manifest", "offline", "same", "state-retry"].map(name => [name]);
+  }
   const scenarios = [["success", "installed"], ["tamper", "failed"], ["rollback", "rolled-back"]];
   if (versionOf(installed) === "1.20.1") scenarios.push(["module-rejected", "failed"], ["missing-module", "rolled-back"]);
   else scenarios.push(["module-install", "installed"], ["module-rollback", "rolled-back"]);
-  if (installed === target) scenarios.push(["state-retry", "installed"]);
   if (hasModules(target)) scenarios.push(["missing-schema", "rolled-back"]);
   return scenarios;
 }
@@ -418,7 +525,13 @@ function cleanup(temp, root) {
         const root = fs.mkdtempSync(path.join(temp, "pea-update-smoke-"));
         // 第二段成功用例从实际安装的过渡版继续，其他用例各用一份独立模拟档案。
         const resume = scenario === "success" && previous;
-        const result = await runScenario(browser, root, scenario, expected, installed, target, resume);
+        let result;
+        try {
+          result = await runScenario(browser, root, scenario, expected, installed, target, resume);
+        } catch (error) {
+          cleanup(temp, root);
+          throw error;
+        }
         if (scenario === "success" && target !== source) previous = result;
         else cleanup(temp, root);
         if (resume) cleanup(temp, resume.root);

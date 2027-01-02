@@ -76,73 +76,117 @@
     };
   }
 
+  // 下载跟踪独立于设置面板，关闭设置后仍能收到就绪提示。
+  let update = {};
+  function renderUpdate(next = update) {
+    update = next;
+    const check = el("#updateCheck");
+    if (!check) return;
+    const install = el("#updateInstall"), notes = el("#updateNotes");
+    check.disabled = ["checking", "downloading"].includes(update.phase);
+    install.hidden = install.disabled = !update.release;
+    el("#updateStatus").textContent = update.message || "";
+    notes.textContent = update.release?.notes || "";
+    notes.hidden = !notes.textContent;
+    const report = update.report;
+    el("#updateIssue").hidden = !report;
+    if (report) {
+      const {context, label, advice} = ArchiveV2.exchange.reportLines(report);
+      const field = el("#updateIssueText");
+      field.hidden = true;
+      field.value = ["PEA 程序更新错误报告", context, label, "原因　" + report.reason, advice].join("\n");
+      el("#updateIssueDetails").textContent = [context, label, advice].join("\n");
+    }
+  }
+
+  async function followUpdate(job) {
+    renderUpdate({phase:"downloading", job, message:"正在下载并校验更新包…"});
+    const deadline = Date.now() + 210000;
+    while (Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 700));
+      const result = await api("/api/update/status");
+      if (!result.ok || result.job !== job || result.phase === "downloading") continue;
+      renderUpdate(result);
+      if (result.phase === "ready") toast(result.message);
+      if (result.phase === "failed") toast(result.message + " · 请在关于与更新查看错误报告", true);
+      return;
+    }
+    renderUpdate({message:"暂时无法读取下载进度，请稍后重新检查。"});
+  }
+
+  async function offerUpdate(release) {
+    if (release !== update.release || !release || modalIsOpen("#confirmModal")) return;
+    const confirmed = await confirmDialog({
+      title:"发现新版本 v" + release.version,
+      message:[release.notes, "确认后下载并校验更新包，重启后生效。"].filter(Boolean).join("\n\n"),
+      confirmText:"现在更新", cancelText:"稍后",
+    });
+    if (!confirmed || release !== update.release) return;
+    renderUpdate({phase:"downloading", message:"正在准备下载…"});
+    const {version, sha256, bytes, notes} = release;
+    const result = await api("/api/update/download", {method:"POST", body:{version, sha256, bytes, notes}});
+    if (result.ok) return followUpdate(result.job);
+    const message = result.error || "未能开始下载，请重新检查";
+    renderUpdate({message});
+    toast(message, true);
+  }
+
+  async function checkForUpdate({startup = false, exchangeStartup} = {}) {
+    if (["checking", "downloading"].includes(update.phase)) return;
+    const previous = update;
+    renderUpdate({phase:"checking", message:"正在检查官方发布…"});
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 8000);
+    const url = startup ? "/api/update/check?startup=1" : "/api/update/check";
+    const result = await api(url, {signal:controller.signal});
+    clearTimeout(timeout);
+    if (!result.ok || result.status === "skipped") {
+      const message = controller.signal.aborted ? "检查更新超时，请稍后再试" : result.error;
+      renderUpdate(startup ? previous : {message:message || "暂时无法检查更新，请稍后再试"});
+      return;
+    }
+    if (result.status === "downloading") return followUpdate(result.job);
+    if (result.status === "ready") return renderUpdate(result);
+    const release = result.release;
+    if (result.status !== "available") {
+      const message = result.status === "incompatible" ? "v" + release.version + " 需要手动升级，请查看发布说明。" :
+        result.status === "unreleased" ? "暂未发布可自动安装的更新包。" : "没有比当前版本更新的发布。";
+      renderUpdate(startup ? previous : {message});
+      return;
+    }
+    renderUpdate({release, message:"可更新到 v" + release.version + "。"});
+    if (startup) {
+      // 两个检查并发进行，只协调弹窗顺序，避免覆盖待确认的入库预览。
+      await exchangeStartup;
+      if (modalIsOpen("#exchangeModal")) {
+        await new Promise(resolve => {
+          const observer = new MutationObserver(() => {
+            if (modalIsOpen("#exchangeModal")) return;
+            observer.disconnect();
+            resolve();
+          });
+          observer.observe(el("#exchangeModal"), {attributes:true, attributeFilter:["class"]});
+        });
+      }
+      if (release !== update.release) return;
+      if (activeOverlayRoot()) {
+        toast("发现新版本 v" + release.version + " · 请在关于与更新查看");
+        return;
+      }
+    } else if (!modalIsOpen("#settingsModal") || el("#settingsPage-about").hidden) return;
+    return offerUpdate(release);
+  }
+
   function bindProjectUpdate() {
-    const check = el("#updateCheck"), install = el("#updateInstall"), status = el("#updateStatus");
-    const notes = el("#updateNotes");
-    let release, checked = false;
-    function busy(value) {
-      check.disabled = value;
-      install.disabled = value || !release;
-    }
-    async function follow(job) {
-      busy(true);
-      const end = Date.now() + 210000;
-      while (check.isConnected && Date.now() < end) {
-        await new Promise(resolve => setTimeout(resolve, 1000));
-        if (!check.isConnected) return;
-        const result = await api("/api/update/status");
-        if (!check.isConnected) return;
-        if (!result.ok || result.job !== job) continue;
-        status.textContent = result.message;
-        if (result.phase === "installed" || result.phase === "rolled-back") {
-          status.textContent += "，正在刷新页面…";
-          await new Promise(resolve => setTimeout(resolve, 1000));
-          if (check.isConnected) location.reload();
-          return;
-        }
-        if (result.phase === "failed") {
-          busy(false);
-          return;
-        }
-      }
-      status.textContent = "服务暂未恢复，请稍后刷新查看结果。";
-      busy(false);
-    }
-    check.onclick = async () => {
-      if (check.disabled) return;
-      checked = true;
-      release = null;
-      notes.hidden = true;
-      busy(true);
-      status.textContent = "正在检查官方发布…";
-      const result = await api("/api/update/check");
-      if (!result.ok) status.textContent = result.error || "检查更新失败";
-      else if (result.status === "unreleased") status.textContent = "暂未发布可自动安装的更新包。";
-      else if (result.status === "current") status.textContent = "没有比当前版本更新的发布。";
-      else if (result.status === "incompatible") status.textContent = `v${result.release.version} 需要手动升级，请查看发布说明。`;
-      else if (result.status === "available") {
-        release = result.release;
-        status.textContent = `可更新到 v${release.version}。`;
-        notes.textContent = release.notes || "";
-        notes.hidden = !release.notes;
-      }
-      busy(false);
-    };
-    install.onclick = async () => {
-      if (!release || !confirm(`安装 v${release.version} 并重启？请先保存正在编辑的内容。`)) return;
-      const target = release;
-      release = null;
-      busy(true);
-      status.textContent = "正在准备更新…";
-      const result = await api("/api/update/install", { method: "POST", body: { version: target.version, sha256: target.sha256 } });
-      if (result.ok) return follow(result.job);
-      status.textContent = result.error || "未能启动更新，请重新检查";
-      busy(false);
-    };
+    el("#updateCheck").onclick = () => checkForUpdate();
+    el("#updateInstall").onclick = () => offerUpdate(update.release);
+    el("#updateCopy").onclick = () => ArchiveV2.exchange.copyReport(el("#updateIssueText"), toast);
+    renderUpdate();
+    const before = update;
     api("/api/update/status").then(result => {
-      if (!result.ok || !result.job || checked || !check.isConnected) return;
-      status.textContent = result.message;
-      if (result.phase === "downloading" || result.phase === "restarting") follow(result.job);
+      if (!result.ok || !result.job || update !== before || update.phase === "downloading") return;
+      if (result.phase === "downloading") return followUpdate(result.job);
+      if (result.phase === "ready" || (!update.release && update.phase !== "checking")) renderUpdate(result);
     });
   }
 
@@ -483,11 +527,16 @@
         <a class="btn btn-sm" href="https://github.com/adolfsu/Personal-Entertainment-Archive" target="_blank" rel="noopener noreferrer">GitHub</a>
         <a class="btn btn-sm" href="https://cnb.cool/adolfsu/Personal-Entertainment-Archive" target="_blank" rel="noopener noreferrer">CNB</a>
         <button type="button" class="btn btn-sm" id="updateCheck">检查更新</button>
-        <button type="button" class="btn btn-sm" id="updateInstall" disabled>更新并重启</button>
+        <button type="button" class="btn btn-sm" id="updateInstall" disabled hidden>下载更新</button>
       </div>
       <p class="tip" id="updateStatus" role="status"></p>
       <p class="tip update-notes" id="updateNotes" hidden></p>
-      <p class="tip">点击「检查更新」才会联网查询正式版本。安装更新前请先保存草稿。</p>`;
+      <p class="tip">启动时自动检查一次。确认后才会下载更新包。</p>
+      <section id="updateIssue" hidden>
+        <p class="tip update-notes" id="updateIssueDetails"></p>
+        <button type="button" class="btn btn-sm" id="updateCopy">复制错误报告</button>
+        <textarea id="updateIssueText" aria-label="更新错误报告全文" readonly hidden></textarea>
+      </section>`;
     const panels = {appearance, network, backup, media, about, danger:backupManager.clearHTML};
     return `<div class="settings-nav" role="tablist" aria-label="设置分组" aria-orientation="vertical">
       ${groups.map(([key, title, path]) => `<button type="button" role="tab" id="settingsTab-${key}" data-settings-tab="${key}" aria-controls="settingsPage-${key}">
@@ -681,6 +730,6 @@
   }
 
   globalThis.ArchiveV2 = Object.assign(globalThis.ArchiveV2 || {}, {
-    settings: { openSettings, closeSettings, bindSettings },
+    settings: { openSettings, closeSettings, bindSettings, checkForUpdate },
   });
 })();

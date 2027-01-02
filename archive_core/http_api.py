@@ -320,11 +320,17 @@ class ArchiveRequestHandler(BaseHTTPRequestHandler):
                 return self.send_json({"ok": True, **state})
             if p == "/api/update/check":
                 coordinator = getattr(self.server, "updater", None)
+                startup = qs.get("startup") == ["1"]
                 if not coordinator:
+                    if startup:
+                        return self.send_json({"ok": True, "status": "skipped"})
                     return self.send_json({"ok": False, "error": "请用启动脚本启动项目后再检查"}, 503)
                 try:
-                    return self.send_json({"ok": True, **coordinator.check(self.file_version())})
+                    result = coordinator.check(self.file_version(), startup=startup)
+                    return self.send_json({"ok": True, **result})
                 except update_release.UpdateError as e:
+                    if startup:
+                        return self.send_json({"ok": True, "status": "skipped"})
                     return self.send_json({"ok": False, "error": str(e)}, 503)
             if p in ("/", "/index.html"):
                 return self.serve_file(os.path.join(self.web_dir, "index.html"))
@@ -411,7 +417,7 @@ class ArchiveRequestHandler(BaseHTTPRequestHandler):
                 else:
                     return self.send_json({"ok": False, "error": "未知高清化操作"}, 404)
                 return self.send_json({"ok": True, **self.server.upscale.status()}, 202)
-            if p == "/api/update/install":
+            if p in ("/api/update/download", "/api/update/install"):
                 if not coordinator:
                     return self.send_json({"ok": False, "error": "更新服务尚未启动"}, 503)
                 body = self.read_body()

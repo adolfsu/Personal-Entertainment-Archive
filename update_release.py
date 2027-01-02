@@ -15,6 +15,7 @@ import threading
 import time
 import zipfile
 from contextlib import suppress
+from http.client import HTTPException
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
@@ -60,7 +61,7 @@ def version_key(value):
 
 
 def validate_release(value):
-    if not isinstance(value, dict) or value.get("format") != FORMAT:
+    if not isinstance(value, dict) or type(value.get("format")) is not int or value["format"] != FORMAT:
         raise UpdateError("无法识别发布清单")
     version_key(value.get("version"))
     if value.get("packageType", "update") != "update":
@@ -71,7 +72,7 @@ def validate_release(value):
             raise UpdateError("发布清单中的更新包地址与官方仓库或版本不一致")
     if (type(value.get("archiveSchema")) is not int or
             type(value.get("bytes")) is not int or not 0 < value["bytes"] <= MAX_PACKAGE or
-            not re.fullmatch(r"[a-f0-9]{64}", str(value.get("sha256", ""))) or
+            not isinstance(value.get("sha256"), str) or not re.fullmatch(r"[a-f0-9]{64}", value["sha256"]) or
             not isinstance(value.get("notes", ""), str)):
         raise UpdateError("发布清单缺少有效的档案格式、大小或校验值")
     release = {key: value.get(key, "") for key in ("format", "version", "archiveSchema", "bytes", "sha256", "notes")}
@@ -98,7 +99,9 @@ class ReleaseRedirect(HTTPRedirectHandler):
 def open_release(url, hosts=GITHUB_HOSTS):
     if not is_safe_download(url, hosts):
         raise UpdateError("下载地址不属于官方仓库")
-    return build_opener(ReleaseRedirect(hosts)).open(Request(url, headers={"User-Agent": "PEA-Updater"}), timeout=12)
+    timeout = 3 if url.endswith("/" + METADATA) else 12
+    request = Request(url, headers={"User-Agent": "PEA-Updater"})
+    return build_opener(ReleaseRedirect(hosts)).open(request, timeout=timeout)
 
 
 def download_urls(version):
@@ -108,7 +111,7 @@ def download_urls(version):
 
 
 def release_source(release):
-    """下载包时沿用取清单时的那个源，避免两边版本不同导致校验失败。"""
+    """取到镜像清单时直接从镜像下载。"""
     name = release.get("source")
     for source_name, base, hosts in SOURCES:
         if source_name == name:
@@ -129,7 +132,7 @@ def fetch_release():
             else:
                 problems.append(f"{name} 返回 HTTP {exc.code}")
             continue
-        except (OSError, URLError, UpdateError):
+        except (OSError, HTTPException, UpdateError):
             problems.append(f"无法连接 {name}")
             continue
         try:
@@ -191,6 +194,11 @@ def digest_file(path):
 
 
 def unpack_package(package, target, release):
+    verify_package(package, release, target=target)
+
+
+def verify_package(package, release, *, target=None):
+    """下载时只校验清单和包内容。仅解包调用方提供写入目录。"""
     if package.stat().st_size != release["bytes"] or digest_file(package) != release["sha256"]:
         raise UpdateError("更新包大小或 SHA-256 不匹配")
     with zipfile.ZipFile(package) as bundle:
@@ -215,6 +223,8 @@ def unpack_package(package, target, release):
         detail = json.loads(bundle.read(METADATA))
         if detail != {key: release[key] for key in ("format", "version", "archiveSchema")}:
             raise UpdateError("更新包标注的版本或档案格式与发布清单不一致")
+        if target is None:
+            return
         for info in entries:
             if info.filename == METADATA:
                 continue
@@ -229,19 +239,28 @@ def unpack_package(package, target, release):
 
 
 def download_package(release, path):
-    base, hosts = release_source(release)
-    field = "mirrorDownloadUrl" if release.get("source") == "CNB" else "downloadUrl"
-    url = release.get(field) or f"{base}/download/v{release['version']}/{PACKAGE}"
-    with open_release(url, hosts) as source, path.open("xb") as output:
-        count = 0
-        while True:
-            chunk = source.read(65536)
-            if not chunk:
-                break
-            count += len(chunk)
-            if count > release["bytes"]:
-                raise UpdateError("下载的更新包超过清单标注大小")
-            output.write(chunk)
+    # 镜像只替换传输地址，版本、大小和 SHA-256 始终来自用户确认的同一份清单。
+    sources = [release]
+    if release.get("source") != "CNB":
+        sources.append(dict(release, source="CNB"))
+    with path.open("xb") as output:
+        for source in sources:
+            base, hosts = release_source(source)
+            field = "mirrorDownloadUrl" if source.get("source") == "CNB" else "downloadUrl"
+            url = source.get(field) or f"{base}/download/v{release['version']}/{PACKAGE}"
+            try:
+                with open_release(url, hosts) as response:
+                    while chunk := response.read(65536):
+                        if output.tell() + len(chunk) > release["bytes"]:
+                            raise UpdateError("更新包大小或 SHA-256 不匹配")
+                        output.write(chunk)
+                    if getattr(response, "length", None):
+                        raise HTTPException("下载连接提前关闭")
+                return
+            except (OSError, HTTPException):
+                output.seek(0)
+                output.truncate()
+    raise UpdateError("无法从官方发布源下载更新包，请检查网络后重试")
 
 
 def state_dir(base):
@@ -259,18 +278,18 @@ def update_state(directory):
         return {}
 
 
-def state_record(job, phase, message):
-    return {"job": job, "phase": phase, "message": message, "updatedAt": int(time.time())}
+def state_record(job, phase, message, **details):
+    return {"job": job, "phase": phase, "message": message, "updatedAt": int(time.time()), **details}
 
 
-def set_state(directory, job, phase, message):
+def set_state(directory, job, phase, message, **details):
     path = directory / "state.json"
     output = tempfile.NamedTemporaryFile(mode="w", dir=directory, prefix="state.", suffix=".tmp",
                                          encoding="utf-8", delete=False)
     tmp = Path(output.name)
     try:
         with output:
-            json.dump(state_record(job, phase, message), output, ensure_ascii=False, indent=2)
+            json.dump(state_record(job, phase, message, **details), output, ensure_ascii=False, indent=2)
             output.write("\n")
         # Windows 上其他进程短暂读取状态时可能阻止替换。只重试这一步，始终保留完整的旧状态。
         for delay in (0.02, 0.05, 0.1, 0.2):
@@ -305,14 +324,59 @@ class Coordinator:
         self.version = version
         self.schema = schema
         self.lock = threading.Lock()
-        self.ready = None
+        self.startup_checked = False
+        self.ready = None  # 仅供安装器停服交接，下载就绪不影响档案读写。
         self.stopping = False
         self.worker = None
         self.unsaved_failure = None
 
+    def _failure_details(self, job, version, stage, message):
+        report = dict(time=time.strftime("%Y-%m-%d %H:%M:%S"), version=self.version,
+                      batch=job, receipt="未应用", category="程序更新", title="娱乐档案",
+                      record="v" + version, operation=stage, reason=message,
+                      owner="本地 PEA", suggestion="重新检查更新后再下载。若仍校验失败，请将报告交给维护者。")
+        return {"targetVersion": version, "report": report}
+
+    def _download_state(self, root):
+        state = update_state(root)
+        if state.get("phase") != "ready":
+            return state
+        # 进程重开或附件被外部移除后，不能只凭旧状态禁止用户重新下载。
+        job = state.get("job")
+        if not isinstance(job, str) or not re.fullmatch(r"[a-f0-9]{16}", job):
+            return {}
+        work = root / job
+        try:
+            if linked(work) or linked(work / METADATA) or linked(work / PACKAGE):
+                raise UpdateError("更新工作目录不能是链接")
+            release = validate_release(read_json(work / METADATA))
+            if eligibility(release, self.version, self.schema) != "available":
+                return {}
+            if release["version"] != state.get("targetVersion") or release["sha256"] != state.get("sha256"):
+                raise UpdateError("更新清单已变化")
+            verify_package(work / PACKAGE, release)
+        except (OSError, ValueError, UpdateError, zipfile.BadZipFile) as exc:
+            # 重新校验时同样丢弃损坏的附件，只处理本次任务的两个固定文件。
+            if not isinstance(exc, OSError) or isinstance(exc, FileNotFoundError):
+                with suppress(OSError):
+                    if not linked(work):
+                        (work / PACKAGE).unlink(missing_ok=True)
+                        (work / METADATA).unlink(missing_ok=True)
+                        work.rmdir()
+            message = "更新包缺失或校验失败，请重新检查更新"
+            version = state.get("targetVersion")
+            try:
+                version_key(version)
+            except UpdateError:
+                version = "未知"
+            details = self._failure_details(job, version, "复核更新包", message)
+            self._publish(root, job, "failed", message, **details)
+            return state_record(job, "failed", message, **details)
+        return state
+
     def status(self):
         with self.lock:
-            state = update_state(state_dir(self.base))
+            state = self._download_state(state_dir(self.base))
             failed = self.unsaved_failure
             # 仅补偿本进程未能写回的失败，不能遮住后续任务或安装器写入的结果。
             if failed and (not state or (state.get("job") == failed["job"] and
@@ -323,16 +387,16 @@ class Coordinator:
                 return {**state, "phase": "failed", "message": "上次更新未完成，请重新检查更新"}
             return state
 
-    def _publish(self, root, job, phase, message):
+    def _publish(self, root, job, phase, message, **details):
         # 调用方持有 self.lock，与本服务的状态轮询互斥。
         try:
             if phase == "downloading":
                 root.mkdir(exist_ok=True)
-            set_state(root, job, phase, message)
+            set_state(root, job, phase, message, **details)
         except OSError as exc:
             if phase != "failed":
                 raise UpdateError("无法写入更新状态，未替换程序文件，请稍后重试") from exc
-            self.unsaved_failure = state_record(job, phase, message)
+            self.unsaved_failure = state_record(job, phase, message, **details)
         else:
             self.unsaved_failure = None
 
@@ -343,9 +407,18 @@ class Coordinator:
             self.stopping = True
             return True
 
-    def check(self, disk_version):
+    def check(self, disk_version, *, startup=False):
         if disk_version != self.version:
             raise UpdateError("磁盘版本与正在运行的版本不同，请先重启")
+        state = self.status()
+        if state.get("phase") in ("downloading", "ready"):
+            return {"current": self.version, "status": state["phase"], **state}
+        if startup:
+            # 同一服务打开多个页面或刷新时，只有首次启动检查会访问发布源。
+            with self.lock:
+                if self.startup_checked:
+                    return {"current": self.version, "status": "skipped"}
+                self.startup_checked = True
         release = fetch_release()
         result = {"current": self.version, "status": "unreleased"}
         if release:
@@ -366,40 +439,46 @@ class Coordinator:
             version_key(expected.get("version"))
             if not re.fullmatch(r"[a-f0-9]{64}", str(expected.get("sha256", ""))):
                 raise UpdateError("请重新检查更新")
+            if self._download_state(root).get("phase") == "ready":
+                raise UpdateError("已就绪，重启后更新")
             job = secrets.token_hex(8)
-            self._publish(root, job, "downloading", "正在下载并校验更新包…")
+            self._publish(root, job, "downloading", "正在下载并校验更新包…", targetVersion=expected["version"])
             self.worker = threading.Thread(target=self.prepare, args=(root, job, expected), daemon=True)
             self.worker.start()
         return job
 
     def prepare(self, root, job, expected):
-        work = root / job
+        stage = "检查发布清单"
         try:
             release = fetch_release()
             if (not release or eligibility(release, self.version, self.schema) != "available" or
-                    any(release[k] != expected[k] for k in ("version", "sha256"))):
-                raise UpdateError("可用版本已变化，请重新检查")
-            work.mkdir()
-            package = work / PACKAGE
-            download_package(release, package)
-            unpack_package(package, work / "new", release)
-            package.unlink()
-            runner = work / "runner.py"
-            shutil.copyfile(__file__, runner)
-            write_json(work / "job.json", {"old": self.version, "new": release["version"],
-                                           "port": self.server.server_address[1]})
-            with self.lock:
-                self._publish(root, job, "restarting", "更新包已验证，正在重启…")
-            with (work / "update.log").open("ab") as log:
-                subprocess.Popen([sys.executable, "-B", str(runner), "apply"], cwd=self.base,
-                                 stdin=subprocess.DEVNULL, stdout=log, stderr=log, **launch_options())
-            self.ready = work / "stopped"
+                    any(release[k] != expected[k] for k in ("version", "sha256")) or
+                    any(expected[k] != release[k] for k in ("bytes", "notes") if k in expected)):
+                raise UpdateError("可用版本或校验值已变化，请重新检查")
+            stage = "下载更新包"
+            with tempfile.TemporaryDirectory(dir=root) as temp:
+                candidate = Path(temp) / job
+                candidate.mkdir()
+                package = candidate / PACKAGE
+                download_package(release, package)
+                stage = "校验更新包"
+                verify_package(package, release)
+                write_json(candidate / METADATA, release)
+                # 只将校验后的整对文件移至任务目录，状态写入失败时一起撤回。
+                with self.lock:
+                    work = root / job
+                    candidate.replace(work)
+                    try:
+                        self._publish(root, job, "ready", "已就绪，重启后更新",
+                                      targetVersion=release["version"], sha256=release["sha256"])
+                    except UpdateError:
+                        work.replace(candidate)
+                        raise
         except Exception as exc:
-            message = str(exc) if isinstance(exc, UpdateError) else "下载或校验失败，未替换程序文件"
+            message = str(exc) if isinstance(exc, UpdateError) else "更新包下载或校验失败，请重新检查"
+            details = self._failure_details(job, expected["version"], stage, message)
             with self.lock:
-                self._publish(root, job, "failed", message)
-            return
-        self.server.shutdown()
+                self._publish(root, job, "failed", message, **details)
 
 
 def wait_for_server(child, port, version, identity):

@@ -328,6 +328,90 @@ class TestUpdateRelease(unittest.TestCase):
             opened.assert_called_once_with(release[field], hosts)
             self.assertEqual(target.read_bytes(), b"package")
 
+    def test_startup_check_runs_once_even_offline_and_manual_can_retry(self):
+        coordinator = updater.Coordinator(Mock(), self.base, "1.9.0", 2)
+        with patch.object(updater, "open_release", side_effect=TimeoutError) as offline:
+            with self.assertRaises(updater.UpdateError):
+                coordinator.check("1.9.0", startup=True)
+            self.assertEqual(coordinator.check("1.9.0", startup=True)["status"], "skipped")
+            self.assertEqual(offline.call_count, 2)
+        for version, status in (("1.10.0", "available"), ("1.9.0", "current"), ("1.8.99", "current")):
+            release = dict(version=version, archiveSchema=2)
+            with patch.object(updater, "fetch_release", return_value=release) as fetch:
+                self.assertEqual(coordinator.check("1.9.0")["status"], status)
+                fetch.assert_called_once()
+
+    def test_interrupted_download_restarts_from_mirror_with_original_hash(self):
+        release = dict(version="1.10.0", bytes=7, source="GitHub", **updater.download_urls("1.10.0"))
+        primary = io.BytesIO()
+        primary.read = Mock(side_effect=[b"partial", TimeoutError()])
+        target = self.base / "download.zip"
+        with patch.object(updater, "open_release", side_effect=[primary, io.BytesIO(b"package")]) as opened:
+            updater.download_package(release, target)
+        self.assertEqual([call.args[0] for call in opened.call_args_list],
+                         [release["downloadUrl"], release["mirrorDownloadUrl"]])
+        self.assertEqual(target.read_bytes(), b"package")
+
+    def test_confirmed_download_keeps_only_verified_pair_and_does_not_stop_server(self):
+        server = Mock()
+        coordinator = updater.Coordinator(server, self.base, "1.8.0", 2)
+        out = updater.build_package(self.base, self.base / "dist", 2)
+        metadata = (out / updater.METADATA).read_bytes()
+        package = (out / updater.PACKAGE).read_bytes()
+        root = updater.state_dir(self.base)
+        with patch.object(updater, "open_release", side_effect=[io.BytesIO(metadata), io.BytesIO(metadata),
+                                                                io.BytesIO(package)]) as opened, \
+                patch.object(updater.subprocess, "Popen") as launch:
+            checked = coordinator.check("1.8.0", startup=True)
+            self.assertEqual(checked["status"], "available")
+            self.assertEqual(opened.call_count, 1)
+            self.assertFalse(root.exists())
+            job = coordinator.start(checked["release"], "1.8.0")
+            coordinator.worker.join(timeout=5)
+            state = coordinator.status()
+            self.assertEqual(state["phase"], "ready", state)
+            self.assertEqual(state["message"], "已就绪，重启后更新")
+            self.assertEqual({item.name for item in (root / job).iterdir()}, {updater.PACKAGE, updater.METADATA})
+            self.assertEqual((root / job / updater.PACKAGE).read_bytes(), package)
+            self.assertEqual(updater.read_json(root / job / updater.METADATA)["sha256"], state["sha256"])
+            self.assertIsNone(coordinator.ready)
+            server.shutdown.assert_not_called()
+            launch.assert_not_called()
+            other = updater.Coordinator(Mock(), self.base, "1.8.0", 2)
+            self.assertEqual(other.check("1.8.0", startup=True)["status"], "ready")
+            with self.assertRaises(updater.UpdateError):
+                other.start(checked["release"], "1.8.0")
+            self.assertEqual(opened.call_count, 3)
+            (root / job / updater.PACKAGE).write_bytes(b"changed after download")
+            failed = other.status()
+            self.assertEqual(failed["phase"], "failed")
+            self.assertEqual(failed["report"]["operation"], "复核更新包")
+            self.assertFalse((root / job).exists())
+            with patch.object(updater, "fetch_release", return_value=checked["release"]):
+                self.assertEqual(other.check("1.8.0")["status"], "available")
+
+    def test_changed_manifest_or_damaged_mirror_never_leaves_a_download(self):
+        coordinator = updater.Coordinator(Mock(), self.base, "1.8.0", 2)
+        out = updater.build_package(self.base, self.base / "dist", 2)
+        expected = updater.read_json(out / updater.METADATA)
+        root = updater.state_dir(self.base)
+        damaged = b"!" * expected["bytes"]
+        for release, count in ((dict(expected, sha256="0" * 64), 1),
+                               (dict(expected, downloadUrl="https://example.org/changed.zip"), 1),
+                               (dict(expected, notes="changed after confirmation"), 1),
+                               (dict(expected, bytes=expected["bytes"] + 1), 1),
+                               (expected, 3)):
+            responses = [io.BytesIO(json.dumps(release).encode()), TimeoutError(), io.BytesIO(damaged)]
+            with patch.object(updater, "open_release", side_effect=responses) as opened:
+                job = coordinator.start(expected, "1.8.0")
+                coordinator.worker.join(timeout=5)
+                state = coordinator.status()
+                self.assertEqual(opened.call_count, count)
+                self.assertEqual(state["phase"], "failed")
+                self.assertEqual(state["report"]["batch"], job)
+                self.assertNotIn("example.org", str(state))
+                self.assertEqual([p.name for p in root.iterdir()], ["state.json"])
+
     def test_state_replace_retries_transient_reader_conflict(self):
         root = updater.state_dir(self.base)
         root.mkdir()
@@ -374,7 +458,7 @@ class TestUpdateRelease(unittest.TestCase):
             self.assertIsNone(coordinator.ready)
             return job
 
-        # 下载替身只提供损坏内容，仍由实际解包流程校验 SHA-256。
+        # 下载替身只提供损坏内容，仍由真实校验流程验证 SHA-256。
         with patch.object(updater, "fetch_release", return_value=release), \
                 patch.object(updater, "download_package", side_effect=lambda _, path: path.write_bytes(b"bad")), \
                 patch.object(updater.subprocess, "Popen") as launch, patch.object(updater.time, "sleep"), \

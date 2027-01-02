@@ -1103,7 +1103,8 @@ async function checkSettingsUI(page, url) {
   await settingsTab(page, 'backup');
   assert.equal(await page.inputValue('#setKeep'), '39');
   assert.equal(calls.filter(path => path === '/api/backups').length, 1);
-  assert.ok(!calls.some(path => ['/api/update/check','/api/proxy/check','/api/clear-data','/api/settings'].includes(path)));
+  assert.equal(calls.filter(path => path === '/api/update/check').length, 1, '只允许启动时检查一次更新');
+  assert.ok(!calls.some(path => ['/api/proxy/check','/api/clear-data','/api/settings'].includes(path)));
   const pending = page.waitForResponse(origin + '/api/settings');
   await page.click('#saveSettings');
   const response = await pending;
@@ -1308,8 +1309,13 @@ async function checkExchange(page, url) {
   await page.waitForFunction(() => document.querySelector('#davPassword').value === '');
   let checks = 0;
   page.on('request', request => { if (request.url().endsWith('/api/exchange/check')) checks++; });
+  // 同时发现新版与新操作包，更新提示排在同步预览之后。
+  await page.route('**/api/update/check?startup=1', route => route.fulfill({json:{
+    ok:true, status:'available', release:{version:'1.27.0', notes:'更新预览测试'}
+  }}), {times:1});
   await page.reload();
   await page.waitForSelector('#exchangeModal.show .exchange-card');
+  assert.equal(await page.isVisible('#confirmModal'), false);
   assert.equal(await page.textContent('#syncEntryBadge'), '1');
   assert.equal(await page.locator('.exchange-card').count(), 1);
   assert.equal(await page.locator('.exchange-card details[open]').count(), 0);
@@ -1320,6 +1326,8 @@ async function checkExchange(page, url) {
   const cancelled = page.waitForResponse(r => r.url().endsWith('/api/assistant/cancel'));
   await page.click('#exchangeClose2');
   assert.ok((await cancelled).ok());
+  await page.locator('#confirmModal.show #confirmMessage').getByText(/更新预览测试/).waitFor();
+  await page.locator('#confirmCancel').click();
   assert.equal((await read()).works.length, 0);
   assert.ok(await page.isVisible('#syncEntryBtn.has-pending #syncEntryBadge'));
   await page.click('#syncEntryBtn');
