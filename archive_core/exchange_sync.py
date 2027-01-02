@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from threading import Lock, Thread
 
-from . import assistant_exchange, bundle_ledger, jianguoyun, storage
+from . import assistant_exchange, bundle_ledger, exchange_reports, jianguoyun, storage
 
 
 def parse_file(raw):
@@ -30,12 +30,13 @@ def timestamp():
 
 
 class Exchange:
-    def __init__(self, base_dir, lib_path, archive_lock, snapshot):
+    def __init__(self, base_dir, lib_path, archive_lock, snapshot, version='未标注'):
         self.config = jianguoyun.Config(base_dir)
         self.library = Path(lib_path)
         self.directory = self.library.parent / '.muse'
         self.cache = self.directory / 'covers'
-        self.ledger = bundle_ledger.Ledger(self.directory / 'receipts')
+        self.reports = exchange_reports.Reports(self.directory, version)
+        self.ledger = bundle_ledger.Ledger(self.directory / 'receipts', self.reports.committed)
         self.archive_lock = archive_lock
         self.snapshot = snapshot
         self.network_lock = Lock()
@@ -89,11 +90,20 @@ class Exchange:
 
     def download(self, client, name):
         with self.network_lock:
-            bundle, digest = parse_file(client.download(name))
-            # 仅缓存已完整下载的不可变文件。文件名中的短哈希不作为幂等依据。
-            path, state = self._state(client)
-            state['files'][name] = digest
-            self._save(path, state)
+            scope = client.destination + ':' + hashlib.sha256(str(name).encode('utf-8')).hexdigest()
+            try:
+                raw = client.download(name)
+                bundle, digest = parse_file(raw)
+                # 仅缓存已完整下载的不可变文件。文件名中的短哈希不作为幂等依据。
+                path, state = self._state(client)
+                state['files'][name] = digest
+                self._save(path, state)
+            except (ValueError, OSError) as exc:
+                code = exchange_reports.sync_failure(exc)
+                self.reports.event('下载操作包', 'file' if code == 'local' and isinstance(exc, ValueError) else code,
+                                   destination=scope)
+                raise
+            self.reports.event('下载操作包', destination=scope)
             return bundle, digest
 
     def _publish(self, client, path, state):
@@ -107,11 +117,15 @@ class Exchange:
                 client.upload(f'operation_result_{digest[:12]}.json', encode(receipt))
                 with self.archive_lock:
                     self.ledger.mark_sent(digest, client.destination)
+                self.reports.event('上传回执', destination=client.destination, digest=digest)
                 sent += 1
-            except FileExistsError:
-                errors.append(f'回执 {digest[:12]} 已有同名文件，无法核验，已保留原件')
-            except ValueError as exc:
-                errors.append(f'回执待重试：{exc}')
+            except (OSError, ValueError) as exc:
+                self.reports.event('上传回执', exchange_reports.sync_failure(exc), destination=client.destination,
+                                   digest=digest, receipt=True)
+                if isinstance(exc, FileExistsError):
+                    errors.append(f'回执 {digest[:12]} 已有同名文件，无法核验，已保留原件')
+                    continue
+                errors.append(f'回执待重试：{exc}' if isinstance(exc, ValueError) else '回执状态保存失败，请重试')
                 break
         uploaded = False
         try:
@@ -122,19 +136,25 @@ class Exchange:
                 state['revision'] = revision
                 self._save(path, state)
                 uploaded = True
-        except (ValueError, KeyError, TypeError) as exc:
-            errors.append(f'镜像待重试：{exc}' if isinstance(exc, ValueError) else '镜像生成失败，请检查档案')
-        except OSError:
-            errors.append('镜像或同步记录保存失败，请重试')
+            self.reports.event('上传镜像', destination=client.destination)
+        except (ValueError, KeyError, TypeError, OSError) as exc:
+            self.reports.event('上传镜像', exchange_reports.sync_failure(exc), destination=client.destination)
+            errors.append(f'镜像待重试：{exc}' if isinstance(exc, ValueError) else '镜像生成或保存失败，请检查档案')
         return dict(receiptsSent=sent, mirrorUploaded=uploaded, errors=errors)
 
     def run(self, client, *, check):
         with self.network_lock:
-            path, state = self._state(client)
-            client.ensure()
-            names = client.list_bundles() if check else []
-            result = self._publish(client, path, state)
+            try:
+                path, state = self._state(client)
+                client.ensure()
+                names = client.list_bundles() if check else []
+                result = self._publish(client, path, state)
+            except Exception as exc:
+                if check:
+                    self.reports.event('检查操作包', exchange_reports.sync_failure(exc), destination=client.destination)
+                raise
             if check:
+                self.reports.event('检查操作包', destination=client.destination)
                 with self.archive_lock:
                     # 仅列目录和检查本地台账，下载与预览由用户发起。
                     files = state['files']

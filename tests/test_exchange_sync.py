@@ -32,7 +32,7 @@ class TestExchange(core.ServerCase):
         self.error = None
         self.settings = dict(account='fixture@example.invalid', password='fixture-only-password',
                              url='https://dav.invalid/dav/')
-        instance = exchange_sync.Exchange(core.TMP, server.LIB_PATH, server._lock, server.exchange_snapshot)
+        instance = exchange_sync.Exchange(core.TMP, server.LIB_PATH, server._lock, server.exchange_snapshot, server.VERSION)
         instance.config = jianguoyun.Config(Path(core.TMP) / self._testMethodName)
         exchange = patch.object(server, '_exchange', instance)
         exchange.start()
@@ -79,6 +79,97 @@ class TestExchange(core.ServerCase):
             self.assertEqual(response.status, expected, result)
             self.assertNotIn(self.settings['password'], str(result))
             return result
+
+    def reports(self):
+        status, result = core.http_json('GET', '/api/exchange/reports')
+        self.assertEqual(status, 200, result)
+        self.assertTrue(result['saved'])
+        return result['items']
+
+    def test_reports_group_failures_and_keep_only_unresolved_after_restart(self):
+        lib = server.default_library()
+        lib['works'] = [core.sample_work('known', '冬日来信')]
+        server.write_library(lib)
+        bundle = dict(self.bundle, baseRevision=server.library_revision(), operations=[
+            dict(op='append_experience', targetWorkId='missing', date='2026-12-01', status='active', content='私密原文'),
+            dict(op='create_work', clientWorkKey='other', work=dict(title='冬日来信', category='book')),
+            dict(op='create_work', clientWorkKey='new', work=dict(title='山海之间', category='book',
+                                                                coverUrl='https://images.example.org/cover.jpg')),
+            dict(op='append_experience', targetClientWorkKey='new', date='2026-12-02', status='active', content='开卷'),
+            dict(op='set_rating', targetClientWorkKey='new', score=9)])
+        preview = self.post('assistant/preview', dict(bundle=bundle))
+        with patch.object(server, '_download_image', side_effect=server.ImageFailure('测试下载失败')):
+            result = self.post('assistant/apply', preview)
+        self.assertEqual(result['coverSummary']['failed'], 1)
+        work = server.load_library()['works'][-1]
+        self.assertEqual((work['rating'], work['experiences'][0]['content']), (9, '开卷'))
+        items = self.reports()
+        self.assertEqual([item['category'] for item in items], ['未匹配', '疑似重复', '封面下载失败'])
+        self.assertEqual([item['owner'] for item in items], ['Muse 助手侧记录', '欧阳手动操作', 'Muse 助手侧记录'])
+        self.assertEqual([item['cover'] for item in items], [False, False, True])
+        self.assertIn('missing', items[0]['record'])
+        self.assertIn('2026-12-01', items[0]['record'])
+        self.assertEqual(items[1]['title'], '冬日来信')
+        self.assertEqual(items[2]['title'], '山海之间')
+        self.assertNotIn('私密原文', str(items))
+        for i, item in enumerate(items, 1):
+            self.assertTrue(item['time'] and item['reason'] and item['suggestion'] and item['operation'])
+            self.assertEqual(item['version'], server.VERSION)
+            self.assertIn(f'第 {i} 项', item['record'])
+            self.assertEqual(item['batch'], preview['sha256'][:12])
+            self.assertEqual(item['receipt'], 'operation_result_' + item['batch'] + '.json')
+        self.post('exchange/resolve', dict(id=items[1]['id']))
+        restarted = exchange_sync.Exchange(core.TMP, server.LIB_PATH, server._lock, server.exchange_snapshot, server.VERSION)
+        with patch.object(server, '_exchange', restarted):
+            self.assertTrue(self.post('assistant/preview', dict(bundle=bundle))['alreadyProcessed'])
+            self.assertEqual(self.reports(), [items[0], items[2]])
+
+    def test_stale_preview_and_source_revision_are_replaced_only_by_same_batch(self):
+        preview = self.post('assistant/preview', dict(bundle=self.bundle))
+        self.post('works', dict(title='其他作品', category='book'))
+        self.post('assistant/apply', preview, 409)
+        items = self.reports()
+        self.assertEqual([i['category'] for i in items], ['版本变化'] * 2)
+        other = dict(self.bundle, operations=[dict(op='set_rating', targetWorkId='absent', score=5)])
+        self.post('assistant/preview', dict(bundle=other), 409)
+        self.assertEqual(len(self.reports()), 3)
+        conflict = self.post('assistant/preview', dict(bundle=self.bundle), 409)
+        self.assertEqual(self.reports()[0]['receipt'], '未生成')
+        self.assertEqual(self.reports()[1]['title'], '本地测试')
+        fresh = self.post('assistant/preview', dict(bundle=self.bundle, repreviewRevision=conflict['currentRevision']))
+        self.post('assistant/apply', fresh)
+        pending, = self.reports()
+        self.assertIn('absent', pending['record'])
+        self.assertNotEqual(pending['batch'], preview['sha256'][:12])
+
+    def test_report_redacts_labels_ids_links_and_internal_details_before_storage(self):
+        marker = 'synthetic-credential'
+        operations = [dict(op='create_work', work=dict(category='book', title=r'D:\Private\hidden.json',
+                                                       coverUrl='https://example.invalid/test.jpg?key=' + marker)),
+                      dict(op='replace_cover', targetWorkId='Authorization: Bearer ' + marker, coverUrl='bad'),
+                      dict(op='set_rating', targetWorkId='/home/fixture/private.json', score=1)]
+        preview = self.post('assistant/preview', dict(bundle=dict(self.bundle, operations=operations)))
+        with patch.object(server, '_download_image', side_effect=server.ImageFailure('upstream ' + marker)):
+            self.post('assistant/apply', preview)
+        items = self.reports()
+        self.assertEqual(len(items), 3)
+        text = str(items) + server._exchange.reports.path.read_text('utf8')
+        self.assertIn('已脱敏', text)
+        for word in [marker, 'hidden.json', 'private.json', 'Authorization', 'upstream', 'example.invalid']:
+            self.assertNotIn(word, text)
+
+    def test_duplicate_conflict_and_local_error_are_actionable(self):
+        lib = server.default_library()
+        lib['works'] = [core.sample_work('known')]
+        server.write_library(lib)
+        bundle = dict(self.bundle, baseRevision=server.library_revision(), operations=[
+            dict(op='set_rating', targetWorkId='known', score=score) for score in [8, 9]])
+        preview = self.post('assistant/preview', dict(bundle=bundle))
+        self.post('assistant/apply', preview)
+        self.assertEqual([item['category'] for item in self.reports()], ['疑似重复', '冲突'])
+        self.post('assistant/preview', dict(fileText='{'), 400)
+        self.assertEqual(self.reports()[0]['category'], '本地数据问题')
+        self.assertEqual(len(self.reports()), 3)
 
     def test_list_cancel_confirm_retry_and_local_edit(self):
         self.post('exchange/test', self.settings)
@@ -133,14 +224,18 @@ class TestExchange(core.ServerCase):
         self.assertIn('应用密码', result.pop('exchange')['errors'][0])
         self.assertEqual(server.library_revision(), result['revision'])
         self.assertFalse(self.outbox)
+        issue, = self.reports()
+        self.assertEqual(issue['category'], '网络或坚果云问题')
+        self.assertIn(self.digest[:12], issue['receipt'])
         self.error = None
-        restarted = exchange_sync.Exchange(core.TMP, server.LIB_PATH, server._lock, server.exchange_snapshot)
+        restarted = exchange_sync.Exchange(core.TMP, server.LIB_PATH, server._lock, server.exchange_snapshot, server.VERSION)
         restarted.config = server._exchange.config
         with patch.object(server, '_exchange', restarted):
             check = self.post('exchange/check')
             self.assertEqual((check['pending'], check['receiptsSent']), ([], 1))
             self.assertEqual(json.loads(next(iter(self.outbox.values()))), result)
             self.assertEqual(self.post('exchange/check')['receiptsSent'], 0)
+            self.assertEqual(self.reports(), [])
         self.assertEqual(len(server.load_library()['works']), 1)
 
     def test_invalid_download_and_connection_errors_leave_manual_entry_available(self):
@@ -177,6 +272,7 @@ class TestExchange(core.ServerCase):
         self.assertTrue(result.pop('exchange')['errors'])
         self.assertEqual(self.post('assistant/preview', dict(fileText=self.raw.decode()))['receipt'], result)
         self.assertFalse(server._exchange.ledger.journal.exists())
+        self.assertEqual(self.reports(), [])
         self.post('assistant/apply', preview, 409)
         self.assertEqual(len(server.load_library()['works']), 1)
 

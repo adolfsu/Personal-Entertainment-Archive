@@ -248,6 +248,10 @@ class ArchiveRequestHandler(BaseHTTPRequestHandler):
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                 pass
 
+    def internal_error(self):
+        self.log_event("http", self.command + " " + urlparse(self.path).path, "fail", level=logging.ERROR, exc=True)
+        self.send_json({"ok": False, "code": "INTERNAL_ERROR", "error": "本地服务暂时失败，请查看日志"}, 500)
+
     def do_HEAD(self):
         url = urlparse(self.path)
         if url.path.startswith("/covers/") or url.path == "/api/img":
@@ -296,6 +300,8 @@ class ArchiveRequestHandler(BaseHTTPRequestHandler):
                 return self.handle_bootstrap()
             if p == "/api/assistant/mirror":
                 return self.handle_mirror()
+            if p == "/api/exchange/reports":
+                return self.handle_exchange("reports", {})
             if p == "/api/exchange/config":
                 return self.handle_exchange("status", {})
             if p == "/api/assistant/covers":
@@ -313,9 +319,8 @@ class ArchiveRequestHandler(BaseHTTPRequestHandler):
             self.log_event("http", "GET " + p, "corrupt", f"{e.reason} {e.detail}", logging.ERROR)
             self.send_json({"ok": False, "dataState": "corrupt",
                             "error": f"主档案损坏，已停止写入以保护原文件：{e.reason}"}, 409)
-        except Exception as e:
-            self.log_event("http", "GET " + p, "fail", f"{type(e).__name__}: {e}", logging.ERROR, exc=True)
-            self.send_json({"ok": False, "error": "本地服务暂时失败，请查看日志"}, 500)
+        except Exception:
+            self.internal_error()
 
     def do_POST(self):
         u = urlparse(self.path)
@@ -347,7 +352,8 @@ class ArchiveRequestHandler(BaseHTTPRequestHandler):
                 self.read_body()
                 return self.handle_source_health(reset=True)
             if p in ("/api/exchange/config", "/api/exchange/test", "/api/exchange/check",
-                     "/api/exchange/preview", "/api/exchange/covers"):
+                     "/api/exchange/preview", "/api/exchange/covers", "/api/exchange/resolve",
+                     "/api/exchange/file-error"):
                 return self.handle_exchange(p.rsplit("/", 1)[1], self.read_body())
             if p in ("/api/sources/tmdb/config", "/api/sources/tmdb/test"):
                 return self.handle_source_config(p.rsplit("/", 1)[1], self.read_body())
@@ -463,9 +469,8 @@ class ArchiveRequestHandler(BaseHTTPRequestHandler):
             self.send_json({"ok": False, "error": str(e)}, 400)
         except ValueError as e:
             self.send_json({"ok": False, "error": str(e)}, 400)
-        except Exception as e:
-            self.log_event("http", "POST " + p, "fail", f"{type(e).__name__}: {e}", logging.ERROR, exc=True)
-            self.send_json({"ok": False, "error": "本地服务暂时失败，请查看日志"}, 500)
+        except Exception:
+            self.internal_error()
 
     def do_PATCH(self):
         coordinator = getattr(self.server, "updater", None)
@@ -490,9 +495,8 @@ class ArchiveRequestHandler(BaseHTTPRequestHandler):
             self.send_json({"ok": False, "error": str(e)}, 400)
         except ValueError as e:
             self.send_json({"ok": False, "error": str(e)}, 400)
-        except Exception as e:
-            self.log_event("http", "PATCH " + u.path, "fail", f"{type(e).__name__}: {e}", logging.ERROR, exc=True)
-            self.send_json({"ok": False, "error": "本地服务暂时失败，请查看日志"}, 500)
+        except Exception:
+            self.internal_error()
 
     def do_DELETE(self):
         coordinator = getattr(self.server, "updater", None)
@@ -508,6 +512,5 @@ class ArchiveRequestHandler(BaseHTTPRequestHandler):
             self.log_event("http", "DELETE " + u.path, "corrupt", f"{e.reason} {e.detail}", logging.ERROR)
             self.send_json({"ok": False, "dataState": "corrupt",
                             "error": f"主档案损坏，已停止写入以保护原文件：{e.reason}"}, 409)
-        except Exception as e:
-            self.log_event("http", "DELETE " + u.path, "fail", f"{type(e).__name__}: {e}", logging.ERROR, exc=True)
-            self.send_json({"ok": False, "error": "本地服务暂时失败，请查看日志"}, 500)
+        except Exception:
+            self.internal_error()

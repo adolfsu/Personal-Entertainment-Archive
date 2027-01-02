@@ -89,6 +89,7 @@ with tempfile.TemporaryDirectory(prefix='grdag-phase1-ui-') as temporary, isolat
 
         # 仅此隔离进程内替换 DAV 传输，保留真实配置、导入和回执逻辑。
         jianguoyun.Client._request = Mock(side_effect=AssertionError('禁止真实 WebDAV 请求'))
+        server._download_image = Mock(side_effect=server.ImageFailure('模拟封面下载失败'))
         raw = json.dumps(dict(protocolVersion=2, type='operation_bundle', baseRevision=server.library_revision(),
                               operations=[dict(op='create_work', work=dict(category='book', title='交换样书'),
                                                clientWorkKey='cw_book'),

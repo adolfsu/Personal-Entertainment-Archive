@@ -13,7 +13,8 @@ def _log_cleanup(module, operation, result, detail, level):
 
 
 class Ledger:
-    def __init__(self, directory):
+    def __init__(self, directory, on_record=None):
+        self.on_record = on_record
         self.directory = Path(directory)
         self.journal = self.directory / 'commit.json'
 
@@ -72,6 +73,8 @@ class Ledger:
         data = dict(receipt=receipt, destination=destination)
         with storage.atomic_output(path, log_event=_log_cleanup) as stream:
             stream.write(json.dumps(data, ensure_ascii=False, allow_nan=False).encode('utf-8'))
+        if self.on_record:
+            self.on_record(digest, receipt)
 
     def pending(self, destination):
         results = []

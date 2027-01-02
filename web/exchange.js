@@ -42,15 +42,83 @@
         <div class="media-cleanup-actions"><button class="btn btn-sm" id="coverExport">导出封面包</button><button class="btn btn-sm" id="coverSync">同步封面到坚果云</button></div>
         <p class="tip" id="coverPackStatus" role="status">ZIP 包含可用缩略图和清单。同步仅上传新增或变化的封面。</p>
       </section>
-    </div>`;
+    </div>
+    <section id="exchangeReports" aria-labelledby="reportTitle" hidden>
+      <div class="exchange-heading">
+        <h3 id="reportTitle">待处理错误报告</h3>
+        <button class="btn btn-sm" id="copyReport">复制整份报告</button>
+      </div>
+      <p id="reportNotice" class="exchange-warning" role="status" hidden></p>
+      <textarea id="reportText" aria-label="错误报告全文" readonly hidden></textarea>
+      <div id="reportItems"></div>
+    </section>`;
 
-  function create({api, el, toast, importBundle, importMuse, cancelPreview, openModal, closeModal, openSettings}) {
+  function create({api, el, esc, toast, importBundle, importMuse, cancelPreview, openModal, closeModal, openSettings}) {
     const post = (action, body = {}) => api('/api/exchange/' + action, {method:'POST', body});
     const fields = {url:'#davUrl', folder:'#davFolder', account:'#davAccount', password:'#davPassword'};
     let config, pending = [], message = '', busy = false, coverBusy = false, coverMessage = '', mounted = false;
 
     let dismissed = false, applying = false;
 
+    let reportRequest = 0;
+    function renderReports({items, saved}) {
+      const report = el('#exchangeReports'), notice = el('#reportNotice');
+      report.hidden = !items.length && saved;
+      el('#reportTitle').textContent = '待处理错误报告 · ' + items.length + ' 项';
+      el('#copyReport').disabled = !items.length;
+      notice.hidden = saved;
+      notice.textContent = saved ? '' : '本地报告文件读写失败，当前记录仅在本次运行可用，请先复制。';
+      const lines = ['PEA 同步与导入错误报告 · ' + items.length + ' 项'];
+      const sections = [];
+      for (const [heading, cover] of [['记录与同步', false], ['封面待补', true]]) {
+        const rows = items.filter(item => item.cover === cover);
+        if (!rows.length) continue;
+        const title = '【' + heading + ' · ' + rows.length + ' 项】';
+        lines.push('', title);
+        sections.push('<h4>' + title + '</h4>');
+        let lastContext;
+        for (const item of rows) {
+          const context = item.time + ' · PEA ' + item.version + ' · 批次 ' + item.batch + ' · 回执 ' + item.receipt;
+          if (context !== lastContext) {
+            lines.push(context);
+            sections.push('<p class="tip">' + esc(context) + '</p>');
+            lastContext = context;
+          }
+          const label = '【' + item.category + '】' + item.title + ' · ' + item.record + ' · ' + item.operation;
+          const advice = '处理方　' + item.owner + '｜下一步　' + item.suggestion;
+          lines.push(label, '原因　' + item.reason, advice);
+          sections.push('<article class="exchange-issue"><strong>' + esc(label) + '</strong>' +
+            '<p>' + esc(item.reason) + '</p><p>' + esc(advice) + '</p>' +
+            '<button class="btn btn-sm btn-ghost" data-resolve="' + esc(item.id) + '">标记已处理</button></article>');
+        }
+      }
+      el('#reportItems').innerHTML = sections.join('');
+      el('#reportText').hidden = true;
+      el('#reportText').value = lines.join('\n');
+    }
+    async function refreshReports() {
+      const request = ++reportRequest;
+      const result = await api('/api/exchange/reports');
+      if (request !== reportRequest) return;
+      if (result.ok) renderReports(result);
+      else toast('待处理报告读取失败，请重新打开同步查看', true);
+    }
+    async function copyReport() {
+      const field = el('#reportText');
+      try {
+        await navigator.clipboard.writeText(field.value);
+        toast('错误报告已复制');
+      } catch {
+        field.hidden = false;
+        field.select();
+        toast('剪贴板不可用，已全选报告，请手动复制', true);
+      }
+    }
+    async function fileError(message) {
+      toast(message, true);
+      await post('file-error');
+      await refreshReports();
+    }
     function values() {
       return Object.fromEntries(Object.entries(fields).map(([key, id]) => [key, el(id)?.value || '']));
     }
@@ -138,7 +206,8 @@
       dismissed = true;
       back();
       closeModal();
-      if (el('#museStatus').dataset.success === 'true') el('#museStatus').hidden = true;
+      el('#museStatus').hidden = el('#museResult').hidden = true;
+      el('#museResult').onclick = null;
     }
     function previewSelected() {
       if (pending.length) return importBundle({name:el('#davQueue').value || pending[0]});
@@ -156,6 +225,15 @@
       el('#davSync').onclick = () => check(false);
       el('#davQueue').onchange = previewSelected;
       el('#museFile').onchange = importMuse;
+      el('#copyReport').onclick = copyReport;
+      el('#reportItems').onclick = async event => {
+        const button = event.target.closest('[data-resolve]');
+        if (!button || button.disabled) return;
+        button.disabled = true;
+        const result = await post('resolve', {id:button.dataset.resolve});
+        if (!result.ok) toast('标记失败，请重试', true);
+        await refreshReports();
+      };
       el('#exchangeConfigure').onclick = () => { close(); openSettings(); };
       el('#coverExport')?.addEventListener('click', () => covers(false));
       el('#coverSync')?.addEventListener('click', () => covers(true));
@@ -191,6 +269,7 @@
       if (result) message = summary(result);
       else if (name) message = '此操作包已处理';
       render();
+      refreshReports();
     }
     async function check(startup = false) {
       mount();
@@ -226,10 +305,12 @@
       } finally {
         busy = false;
         render();
+        refreshReports();
       }
     }
     async function startup() {
       mount();
+      refreshReports();
       config = await api('/api/exchange/config');
       fill();
       render();
@@ -240,6 +321,7 @@
       mount();
       if (!openModal()) return;
       dismissed = false;
+      refreshReports();
       render();
       if (busy) return;
       if (pending.length) await previewSelected();
@@ -274,6 +356,7 @@
       } finally {
         coverBusy = false;
         render();
+        refreshReports();
       }
     }
     function bind() {
@@ -284,7 +367,7 @@
       el('#davTest')?.addEventListener('click', () => configure('test'));
       el('#davClear')?.addEventListener('click', () => configure('clear'));
     }
-    return {bind, startup, dirty, delivered, close, setView, setApplying};
+    return {bind, startup, dirty, delivered, close, setView, setApplying, refreshReports, fileError};
   }
   globalThis.ArchiveV2 = Object.assign(globalThis.ArchiveV2 || {}, {exchange:{html, create}});
 })();

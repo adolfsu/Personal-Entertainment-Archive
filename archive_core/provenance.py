@@ -29,6 +29,12 @@ class Conflict(ValueError):
     """未确认的绑定、过期或其他窗口已更改的预览。"""
 
 
+class StalePreview(Conflict):
+    def __init__(self, candidate):
+        super().__init__("预览已过期或档案已更新，请重新预览")
+        self.candidate = candidate
+
+
 def public_address(value):
     ip = ipaddress.ip_address(value)
     if ip.version == 6:
@@ -584,7 +590,7 @@ def checked_preview(owner, body, revision, *, consume=False):
         saved = _PREVIEWS.get(token) if isinstance(token, str) else None
         if (not saved or saved[0] <= time.monotonic() or saved[1] != owner or
                 not revision or saved[2] != revision or body.get("baseRevision") != revision):
-            raise Conflict("预览已过期或档案已更新，请重新预览")
+            raise StalePreview(saved[3] if saved and saved[1] == owner else None)
         if consume:
             del _PREVIEWS[token]
         return saved[3]

@@ -240,10 +240,11 @@ def _operation(lib, op, row, rating_targets, *, normalize_work, related_series, 
         _require(isinstance(wid, str) and wid, '缺少目标作品 ID')
         work = next((item for item in lib['works'] if item.get('id') == wid), None)
         _require(work is not None, '目标作品不存在')
+        row.update(targetWorkId=wid, title=work.get('title', ''))
         url = op.get('coverUrl')
         _require(isinstance(url, str) and url.strip(), 'coverUrl 不能为空')
         provenance.cover_link(url)
-        row.update(targetWorkId=wid, title=work.get('title', ''), coverUrl=url,
+        row.update(coverUrl=url,
                    previousCoverUrl=catalog.cover_url(work), previousCoverOrigin=provenance.cover_origin(work),
                    state='updated')
         return 'updated', '替换现有封面（确认后下载）'
@@ -419,6 +420,17 @@ def plan(lib, bundle, **catalog_functions):
         if v2 and row['op'] == 'create_work' and state == 'conflict':
             # 同名候选不是临时键解析结果，回执不能把候选 ID 交给助手作后续绑定。
             row.pop('targetWorkId', None)
+        # 校验早退时也保留失败项的定位字段，不把同名候选当作绑定结果。
+        if state == 'failed' and isinstance(op, dict):
+            if row['op'] == 'create_work' and isinstance(op.get('work'), dict):
+                if isinstance(op['work'].get('title'), str):
+                    row.setdefault('title', op['work']['title'])
+            if row['op'] == 'replace_cover' and isinstance(op.get('targetWorkId'), str):
+                row.setdefault('targetWorkId', op['targetWorkId'])
+            if row['op'] == 'update_series' and isinstance(op.get('seriesId'), str):
+                row.setdefault('seriesId', op['seriesId'])
+            if row['op'] == 'append_experience' and isinstance(op.get('date'), str):
+                row.setdefault('date', op['date'])
         row.update(state=state, reason=reason)
         _plan_cover(lib, op, row, pending)
     counts = dict(created=0, updated=0, skipped=0, failed=0)

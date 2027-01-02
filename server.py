@@ -26,9 +26,11 @@ import socket
 import stat
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import time
+import traceback
 import unicodedata
 import uuid
 import webbrowser
@@ -44,7 +46,7 @@ from urllib.request import Request, build_opener, ProxyHandler
 
 import update_release
 from archive_core.http_api import ArchiveRequestHandler
-from archive_core import cover_pack, exchange_sync
+from archive_core import cover_pack, exchange_reports, exchange_sync
 from archive_core import assistant_exchange, backup, catalog, douban_game, provenance, source_health, sources, storage, tmdb_api
 from archive_core.sources import (
     _norm_title, _query_year, _valid_year, _bangumi_rank, _cinemeta_year, _cinemeta_list, _cinemeta_rank,
@@ -140,9 +142,10 @@ PORT = int(os.environ.get("GRDAG_PORT", "8777"))
 # ---------------------------------------------------------------- 日志
 LOG = logging.getLogger("grdag")
 _SECRET_PATTERNS = (
-    (re.compile(r"(?i)(deepseek[_-]?key|api[_-]?key|token|password|secret)\s*[=:：]\s*[^\s,;]+"), r"\1=***"),
-    (re.compile(r"sk-[A-Za-z0-9_\-]{8,}"), "sk-***"),
-    (re.compile(r"(?i)(authorization\s*[:：]\s*)(\S+)"), r"\1***"),
+    (re.compile(r"(?i)(?:authorization|cookie|deepseek[_-]?key|api[_-]?key|token|password|secret|应用密码|令牌)"
+                r"[\"']?\s*[=:：]\s*[^\r\n]*"), "***"),
+    (re.compile(r"(?i)\b(?:basic|bearer)\s+\S+|sk-[A-Za-z0-9_\-]{8,}|eyJ[\w-]+\.[\w.-]+"), "***"),
+    (re.compile(r"(?i)\b(?:https?|file)://\S+|(?:[a-z]:[\\/]|\\\\|(?<!\w)/)[^\r\n]*"), "***"),
 )
 
 
@@ -155,12 +158,18 @@ def redact(text):
 
 
 def log_event(module, operation, result="ok", detail="", level=logging.INFO, exc=None):
-    """统一日志入口；写日志失败绝不影响业务。"""
+    """仅记录栈帧位置，避免 logging 追加未脱敏的异常原文、完整路径和源码。"""
     try:
         msg = f"{module} | {operation} | {result}"
         if detail:
             msg += " | " + redact(detail)
-        LOG.log(level, msg, exc_info=exc)
+        if exc:
+            error = sys.exc_info()[1]
+            if error is not None:
+                frames = traceback.extract_tb(error.__traceback__)
+                stack = " -> ".join(f"{os.path.basename(f.filename)}:{f.lineno} {f.name}" for f in frames)
+                msg += f" | {type(error).__name__}: {redact(error)} | {stack}"
+        LOG.log(level, msg)
     except Exception:
         pass
 
@@ -1703,7 +1712,7 @@ def exchange_snapshot():
         return lib, revision
 
 
-_exchange = exchange_sync.Exchange(BASE_DIR, LIB_PATH, _lock, exchange_snapshot)
+_exchange = exchange_sync.Exchange(BASE_DIR, LIB_PATH, _lock, exchange_snapshot, VERSION)
 
 
 def iter_media(kind):
@@ -3868,8 +3877,6 @@ class Handler(ArchiveRequestHandler):
             return self.send_json(preview)
         except ValueError as e:
             return self.send_json({"ok": False, "error": str(e)}, 400)
-        except Exception as e:
-            return self.send_json({"ok": False, "error": f"{type(e).__name__}: {e}"}, 500)
 
     def handle_tmdb_import(self, body):
         """确认后保存：同 TMDB 身份更新已有作品，否则新建；不按标题合并。"""
@@ -3908,8 +3915,7 @@ class Handler(ArchiveRequestHandler):
             return self.send_json({"ok": False, "error": str(e)}, 409)
         except ValueError as e:
             return self.send_json({"ok": False, "error": str(e)}, 400)
-        except Exception as e:
-            return self.send_json({"ok": False, "error": f"{type(e).__name__}: {e}"}, 500)
+
         return self.send_json({"ok": True, "action": "created" if action == "created" else "updated",
                                "changed": action != "unchanged", "work": work_view(work)})
 
@@ -3931,8 +3937,6 @@ class Handler(ArchiveRequestHandler):
             return self.send_json(preview)
         except ValueError as e:
             return self.send_json({"ok": False, "error": str(e)}, 400)
-        except Exception as e:
-            return self.send_json({"ok": False, "error": f"{type(e).__name__}: {e}"}, 500)
 
     def handle_web_import(self, body):
         """统一网页导入入口：一个输入框同时接受作品链接和书签提取的 JSON。
@@ -3985,8 +3989,7 @@ class Handler(ArchiveRequestHandler):
             draft = resolve_source_link(raw, category)
         except RuntimeError as e:
             return self.send_json({"ok": False, "error": str(e)}, 400)
-        except Exception as e:
-            return self.send_json({"ok": False, "error": f"{type(e).__name__}: {e}"}, 500)
+
         draft["_ready"] = True
         return self.send_json({"ok": True, "kind": "url", "sourceLabel": "链接解析",
                                "draft": draft, "warnings": []})
@@ -4219,6 +4222,14 @@ class Handler(ArchiveRequestHandler):
     def handle_exchange(self, action, body):
         if not isinstance(body, dict):
             raise ValueError('需要 JSON 对象')
+        if action in ('reports', 'resolve'):
+            resolve = body.get('id') if action == 'resolve' else None
+            if action == 'resolve' and (not isinstance(resolve, str) or not re.fullmatch('[a-f0-9]{32}', resolve)):
+                raise ValueError('待处理项标识无效')
+            return self.send_json(dict(ok=True, **_exchange.reports.current(resolve)))
+        if action == 'file-error':
+            _exchange.reports.event('读取操作包', 'file')
+            return self.send_json(dict(ok=True))
         config = _exchange.config
         try:
             if action == 'status':
@@ -4228,13 +4239,24 @@ class Handler(ArchiveRequestHandler):
             if action == 'test':
                 config.client(body).test()
                 return self.send_json(dict(ok=True))
-            client = config.client()
+            try:
+                client = config.client()
+            except ValueError as exc:
+                _exchange.reports.event('连接坚果云', exchange_reports.sync_failure(exc))
+                raise
+            _exchange.reports.event('连接坚果云')
             if action == 'preview':
                 bundle, digest = _exchange.download(client, body.get('name'))
                 return self.preview_assistant(body, bundle, digest, client.destination)
             if action == 'covers':
-                lib, revision = exchange_snapshot()
-                result = cover_pack.sync(lib, revision, read_local_cover, _exchange.cache, client)
+                try:
+                    lib, revision = exchange_snapshot()
+                    result = cover_pack.sync(lib, revision, read_local_cover, _exchange.cache, client)
+                except Exception as exc:
+                    _exchange.reports.event('同步封面包', exchange_reports.sync_failure(exc),
+                                            destination=client.destination, cover=True)
+                    raise
+                _exchange.reports.event('同步封面包', destination=client.destination)
             else:
                 result = _exchange.check(client, body.get('startup') is True)
             return self.send_json(dict(ok=True, **result))
@@ -4246,17 +4268,27 @@ class Handler(ArchiveRequestHandler):
             lib, revision = exchange_snapshot()
             data = cover_pack.export_zip(lib, revision, read_local_cover, _exchange.cache)
         except (ValueError, OSError) as exc:
+            _exchange.reports.event('导出封面包', 'local', cover=True)
             error = str(exc) if isinstance(exc, ValueError) else '封面缓存读写失败，请检查磁盘空间'
             return self.send_json(dict(ok=False, error=error), 409)
+        _exchange.reports.event('导出封面包')
         name = f'cover_pack_{exchange_sync.timestamp()}.zip'
         self._send(200, data, 'application/zip', {'Content-Disposition': f'attachment; filename="{name}"'})
 
     def preview_assistant(self, body, bundle, digest, destination=None):
+        try:
+            return self.plan_bundle(body, bundle, digest, destination)
+        except (OSError, storage.LibraryCorrupt):
+            _exchange.reports.event('预览操作包', 'local', digest=digest)
+            raise
+
+    def plan_bundle(self, body, bundle, digest, destination):
         owner = ('operation_bundle', LIB_PATH)
         with _lock:
             revision = library_revision()
             _exchange.ledger.recover(LIB_PATH)
             previous = _exchange.ledger.get(digest)
+            _exchange.reports.event('预览操作包', digest=digest)
             repreview = body.get('repreviewRevision') == revision
             # 兼容 v1 对象调用方显式要求的重新预览。文件和云端始终按原始字节去重。
             legacy_retry = (destination is None and 'bundle' in body and 'fileText' not in body
@@ -4264,20 +4296,24 @@ class Handler(ArchiveRequestHandler):
             if previous and not legacy_retry:
                 return self.send_json(dict(ok=True, type='operation_preview', alreadyProcessed=True,
                                            message='此操作包已处理', changed=False, receipt=previous, sha256=digest))
+            lib = fill_library_defaults(read_library_file(LIB_PATH))
             if bundle['baseRevision'] != revision and not repreview:
+                _exchange.reports.stale(digest, bundle['operations'], lib)
                 return self.send_json(dict(ok=False, error='操作包来源版本与本地不同，请按当前档案重新预览',
                                            currentRevision=revision), 409)
-            lib = fill_library_defaults(read_library_file(LIB_PATH))
             result = plan_assistant(lib, bundle)
             if previous and result['changed']:
                 raise provenance.Conflict('此操作包已处理，请使用最新镜像生成新的操作包')
             check_library(lib)
             if revision != library_revision():
+                _exchange.reports.bundle(digest, result['items'], failure='version')
                 raise provenance.Conflict('档案已更新，请重新预览')
             result.update(ok=True, baseRevision=revision, sourceRevision=bundle['baseRevision'],
                           protocolVersion=bundle['protocolVersion'])
             if destination is None and _exchange.config.status()['configured']:
                 destination = _exchange.config.client().destination
+            if not previous:
+                _exchange.reports.bundle(digest, result['items'])
             plan = dict(lib=lib, result=result, digest=digest, destination=destination, retry=bool(previous))
             token = provenance.remember_preview(owner, revision, plan)
             if bundle['protocolVersion'] == 1:
@@ -4290,20 +4326,60 @@ class Handler(ArchiveRequestHandler):
         if not isinstance(body, dict):
             raise ValueError('需要 JSON 对象')
         if action == 'preview':
-            if 'fileText' in body:
-                if not isinstance(body['fileText'], str):
-                    raise ValueError('需要 UTF-8 操作包文件')
-                bundle, digest = exchange_sync.parse_file(body['fileText'].encode('utf-8'))
-            else:
-                bundle = body.get('bundle')
-                assistant_exchange.validate_bundle(bundle)
-                digest = hashlib.sha256(exchange_sync.encode(bundle)).hexdigest()
+            try:
+                if 'fileText' in body:
+                    if not isinstance(body['fileText'], str):
+                        raise ValueError('需要 UTF-8 操作包文件')
+                    bundle, digest = exchange_sync.parse_file(body['fileText'].encode('utf-8'))
+                else:
+                    bundle = body.get('bundle')
+                    assistant_exchange.validate_bundle(bundle)
+                    digest = hashlib.sha256(exchange_sync.encode(bundle)).hexdigest()
+            except (ValueError, TypeError, RecursionError):
+                _exchange.reports.event('读取操作包', 'file')
+                raise
+            _exchange.reports.event('读取操作包')
             return self.preview_assistant(body, bundle, digest)
         with _lock:
             revision = library_revision()
-            plan = provenance.checked_preview(('operation_bundle', LIB_PATH), body, revision, consume=True)
+            try:
+                plan = provenance.checked_preview(('operation_bundle', LIB_PATH), body, revision, consume=True)
+            except provenance.StalePreview as exc:
+                if action == 'apply':
+                    stale = exc.candidate
+                    if stale and not _exchange.ledger.contains(stale['digest']):
+                        _exchange.reports.bundle(stale['digest'], stale['result']['items'], failure='version')
+                    elif not stale:
+                        _exchange.reports.event('确认预览', 'version')
+                raise
             if action == 'cancel':
                 return self.send_json(dict(ok=True, changed=False))
+        _exchange.reports.event('确认预览')
+        try:
+            result = self.commit_assistant(plan, revision)
+        except Exception as exc:
+            with _lock:
+                if not _exchange.ledger.contains(plan['digest']):
+                    code = 'version' if isinstance(exc, provenance.Conflict) else 'local'
+                    _exchange.reports.bundle(plan['digest'], plan['result']['items'], failure=code)
+            raise
+        digest, destination = plan['digest'], plan['destination']
+        # 本地提交完成后才联网，通道状态不写入协议回执。
+        if not destination or 'exchange' in result:
+            return self.send_json(result)
+        try:
+            client = _exchange.config.client()
+            if client.destination != destination:
+                raise ValueError('同步配置已更换，请切回原交换目录补传')
+            delivery = _exchange.run(client, check=False)
+        except (ValueError, OSError) as exc:
+            code = 'destination' if '配置已更换' in str(exc) else exchange_reports.sync_failure(exc)
+            _exchange.reports.event('上传回执', code, destination=destination, digest=digest, receipt=True)
+            error = str(exc) if isinstance(exc, ValueError) else '回执或镜像待补传，请检查磁盘和网络'
+            delivery = dict(errors=[error])
+        return self.send_json(dict(result, exchange=delivery))
+
+    def commit_assistant(self, plan, revision):
         lib, result = plan['lib'], plan['result']
         digest, destination = plan['digest'], plan['destination']
         images = prepare_cover_downloads(result['items'])
@@ -4329,20 +4405,10 @@ class Handler(ArchiveRequestHandler):
             except OSError:
                 if not result['changed']:
                     raise
-                return self.send_json(dict(result, exchange=dict(errors=['档案已保存，台账待恢复，请检查磁盘后重试同步'])))
-        # 先完成本地提交。网络错误单独返回，助手协议回执中不写入通道状态。
-        if destination:
-            try:
-                client = _exchange.config.client()
-                if client.destination != destination:
-                    raise ValueError('同步配置已更换，请切回原交换目录补传')
-                delivery = _exchange.run(client, check=False)
-            except ValueError as exc:
-                delivery = dict(errors=[str(exc)])
-            except OSError:
-                delivery = dict(errors=['回执或镜像待补传，请检查磁盘和网络'])
-            return self.send_json(dict(result, exchange=delivery))
-        return self.send_json(result)
+                _exchange.reports.bundle(digest, result['items'], receipt=True)
+                _exchange.reports.event('保存回执', 'local', digest=digest, receipt=True)
+                return dict(result, exchange=dict(errors=['档案已保存，台账待恢复，请检查磁盘后重试同步']))
+        return result
 
     def handle_mirror(self):
         try:

@@ -1294,6 +1294,39 @@ async function checkExchange(page, url) {
   await page.click('#museResult');
   const hash = require('node:crypto').createHash('sha256').update(file.buffer).digest('hex').slice(0,12);
   assert.equal((await receipt).suggestedFilename(), 'operation_result_' + hash + '.json');
+  // 使用隔离页面内的剪贴板替身，避免写入用户的系统剪贴板。
+  await page.evaluate(() => {
+    Object.defineProperty(navigator, 'clipboard', {value:{writeText:async text => { window.copiedReport = text; }}});
+  });
+  const mixed = {...old, protocolVersion:2, baseRevision:(await read()).revision, operations:[
+    {op:'append_experience',targetWorkId:'book-404',date:'2026-12-28',status:'active',content:'不应复制的经历'},
+    {op:'create_work',clientWorkKey:'same',work:{title:work.title,category:'book'}},
+    {op:'create_work',clientWorkKey:'fresh',work:{title:'山海之间',category:'book',coverUrl:'https://images.example.org/book.png'}},
+    {op:'set_rating',targetClientWorkKey:'fresh',score:8},
+    {op:'append_experience',targetClientWorkKey:'fresh',date:'2026-12-29',status:'active',content:'已读三页'},
+  ]};
+  await page.setInputFiles('#museFile', {...file,buffer:Buffer.from(JSON.stringify(mixed))});
+  await page.waitForSelector('.exchange-card.needs-review');
+  for (const checkbox of await page.locator('.exchange-verify input').all()) await checkbox.check();
+  await page.click('#exchangeApply');
+  await page.locator('#reportTitle').getByText(/3 项/).waitFor();
+  assert.match(await page.textContent('#museStatus'), /封面待补\s+山海之间/);
+  const stale = {...old,operations:[{op:'set_rating',targetWorkId:work.id,score:7}]};
+  await page.setInputFiles('#museFile', {...file,buffer:Buffer.from(JSON.stringify(stale))});
+  await page.locator('#reportTitle').getByText(/4 项/).waitFor();
+  await page.click('#copyReport');
+  const copied = await page.evaluate(() => window.copiedReport);
+  for (const text of ['版本变化','未匹配','疑似重复','封面下载失败','批次','回执 未生成',
+    'operation_result_', 'Muse 助手侧记录','欧阳手动操作','山海之间','book-404']) assert.ok(copied.includes(text), text);
+  assert.doesNotMatch(copied, /不应复制的经历|已读三页|https:|fixture-only/);
+  assert.ok(copied.indexOf('封面待补') < copied.indexOf('封面下载失败'));
+  if (process.env.PEA_PRINT_SAMPLE) console.log(copied);
+  await page.click('#exchangeClose2');
+  await page.click('#syncEntryBtn');
+  assert.equal(await page.isVisible('#museStatus'), false);
+  await page.waitForFunction(() => !document.querySelector('#davSync').disabled);
+  await page.locator('.exchange-issue').filter({hasText:'版本变化'}).getByRole('button').click();
+  await page.locator('#reportTitle').getByText(/3 项/).waitFor();
   const conflict = {...old, protocolVersion:2, operations:[
     {op:'set_rating',targetWorkId:work.id,score:9.5},
     {op:'set_rating',targetWorkId:work.id,score:8},
@@ -1317,7 +1350,10 @@ async function checkExchange(page, url) {
   assert.ok((await checked).ok());
   await page.waitForFunction(() => !document.querySelector('#davSync').disabled);
   assert.equal(await page.isVisible('#exchangeModal'), false);
-  console.log('PASS：隔离坚果云、启动检查与空包静默、暂缓重开、整包入库、封面包、文件去重、版本与评分冲突');
+  await page.click('#syncEntryBtn');
+  await page.locator('.exchange-issue').filter({hasText:'山海之间'}).waitFor();
+  assert.equal(await page.isVisible('#museStatus'), false);
+  console.log('PASS：四类报告、复制与处理、刷新保留、隔离坚果云、启动检查与空包静默、暂缓重开、整包入库、封面包、文件去重、版本与评分冲突');
 }
 
 async function checkBackup(page, url) {

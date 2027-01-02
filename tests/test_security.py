@@ -1,5 +1,6 @@
 """HTTP 来源校验、请求大小和远程图片边界回归测试。"""
 import json
+from pathlib import Path
 import socket
 import urllib.error
 import urllib.request
@@ -18,6 +19,31 @@ def raw_request(method, path, body=None, headers=None):
 
 
 class TestSecurityBoundaries(core.ServerCase):
+    def assert_internal_error(self, endpoint, function, body):
+        fake = 'synthetic-credential'
+        message = 'upstream detail ' + r'C:\Users\fixture\library.json' + '\nAuthorization: Bearer ' + fake
+        with mock.patch.object(core.server, function, side_effect=OSError(message)):
+            status, result = core.http_json('POST', '/api/' + endpoint, body)
+        self.assertEqual(status, 500)
+        self.assertEqual(result, dict(ok=False, code='INTERNAL_ERROR', error='本地服务暂时失败，请查看日志'))
+        log = (Path(core.server.LOG_DIR) / 'app.log').read_text('utf8')
+        for value in [endpoint, 'OSError', 'server.py:', '***']:
+            self.assertIn(value, log)
+        for value in [fake, 'library.json', core.ROOT, core.TMP]:
+            self.assertNotIn(value, log)
+
+    def test_tmdb_preview_internal_error(self):
+        self.assert_internal_error('tmdb/preview', 'tmdb_request', {})
+
+    def test_tmdb_import_internal_error(self):
+        self.assert_internal_error('tmdb/import', 'tmdb_request', {})
+
+    def test_youshu_preview_internal_error(self):
+        self.assert_internal_error('youshu/preview', 'validate_youshu_payload', {})
+
+    def test_web_import_internal_error(self):
+        self.assert_internal_error('web-import', 'resolve_source_link', {'input': 'https://example.invalid/book'})
+
     def test_mutations_require_origin_and_json(self):
         body = json.dumps({}).encode()
         status, _, _ = raw_request("POST", "/api/settings", body,

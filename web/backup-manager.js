@@ -325,7 +325,7 @@
       </article>`;
     }
 
-    const exchange = ArchiveV2.exchange.create({api, el, toast, importBundle, importMuse, cancelPreview,
+    const exchange = ArchiveV2.exchange.create({api, el, esc, toast, importBundle, importMuse, cancelPreview,
       openModal, closeModal, openSettings});
     const postMuse = (action, body) => api('/api/assistant/' + action, {method:'POST', body});
     let activePreview = null, requestId = 0;
@@ -355,7 +355,6 @@
         }
       }
       const categories = [...reasons].map(([name, count]) => name + ' ' + count).join(' · ');
-      status.dataset.success = String(!result.failed && !missing.size && !reasons.has(skipLabels.conflict));
       status.innerHTML = `<h3>${alreadyProcessed ? '此操作包已处理' : '入库结果'}</h3>
         <div class="exchange-totals"><strong>入库 ${imported} 项</strong><span>跳过 ${skipped} 项</span><span>失败 ${esc(result.failed)} 项</span></div>
         ${categories ? `<p>跳过原因　${esc(categories)}</p>` : ''}
@@ -373,7 +372,7 @@
       const input = event.target, file = input.files[0];
       input.value = '';
       if (!file) return;
-      if (file.size > 2000000) return toast('操作包不能超过 2 MB', true);
+      if (file.size > 2000000) return exchange.fileError('操作包不能超过 2 MB');
       const current = requestId;
       let fileText;
       try {
@@ -381,11 +380,12 @@
         const decoder = new TextDecoder('utf-8', {fatal:true, ignoreBOM:true});
         fileText = decoder.decode(await file.arrayBuffer());
       } catch {
-        return toast('操作包读取失败，请选择 UTF-8 JSON 文件', true);
+        return exchange.fileError('操作包读取失败，请选择 UTF-8 JSON 文件');
       }
       if (current === requestId) await importBundle({fileText});
     }
     function retryPreview(source, error, revision) {
+      exchange.refreshReports();
       exchange.setView('需要重新预览', '请核对操作包与当前档案');
       el('#exchangeReview').innerHTML = `<p class="exchange-warning" role="alert">${esc(error)}</p>`;
       const button = el('#exchangeApply');
@@ -412,6 +412,7 @@
         return toast('此操作包已处理，可下载原回执');
       }
       activePreview = body;
+      exchange.refreshReports();
       const groups = groupItems(p.items);
       const works = groups.filter(g => !g.series).length;
       const series = groups.length - works;

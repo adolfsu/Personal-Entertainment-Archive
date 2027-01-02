@@ -1249,6 +1249,14 @@ html[data-mode="light"] .modal-box{
 .exchange-verify input{accent-color:var(--lenso-tint);width:16px;height:16px;margin:0}
 #museStatus{margin-bottom:18px}
 #museStatus p{margin:4px 0 0;color:var(--lenso-label-secondary)}
+#exchangeReports{margin-top:20px;padding-top:16px;border-top:1px solid var(--lenso-separator)}
+#exchangeReports .exchange-heading{align-items:center;justify-content:space-between;gap:8px}
+#exchangeReports h4{margin:16px 0 6px;font-size:14px;color:var(--lenso-tint-text)}
+#exchangeReports .tip{font-size:12px;margin-top:12px;font-variant-numeric:tabular-nums}
+#reportText{width:100%;min-height:10em;margin-top:12px}
+.exchange-issue{margin-top:8px;padding:12px 14px;border-radius:12px;background:var(--lenso-background-grouped-secondary);font-size:13px;line-height:1.6}
+.exchange-issue p{margin:4px 0;color:var(--lenso-label-secondary)}
+.exchange-issue button{display:block;margin:6px 0 0 auto}
 .exchange-totals{font-size:15px;gap:16px;margin:8px 0}
 .exchange-totals strong{color:var(--lenso-tint-text)}
 @media(max-width:560px){

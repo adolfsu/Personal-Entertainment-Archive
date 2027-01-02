@@ -11,7 +11,7 @@ const versionOf = folder => fs.readFileSync(path.join(folder, "VERSION"), "utf8"
 const hasModules = folder => fs.existsSync(path.join(folder, "archive_core"));
 const coreModules = ["__init__.py", "schema.py", "storage.py", "backup.py", "catalog.py", "sources.py", "http_api.py"];
 const sourceModules = ["douban_game.py", "provenance.py", "provider_config.py", "source_health.py", "tmdb_api.py"];
-const exchangeModules = ["assistant_exchange.py", "bundle_ledger.py", "cover_pack.py", "exchange_sync.py", "jianguoyun.py"];
+const exchangeModules = ["assistant_exchange.py", "bundle_ledger.py", "cover_pack.py", "exchange_sync.py", "exchange_reports.py", "jianguoyun.py"];
 
 function moduleFiles(folder) {
   // 旧模块版还没有数据源扩展；逐端核对清单，避免只测到新旧目录的共同子集。
